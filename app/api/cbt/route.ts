@@ -106,6 +106,10 @@ function lockedTeacherMenu(teacherExamMode:NonNullable<Awaited<ReturnType<typeof
  return Response.json({error:teacherExamModeMessage,teacherExamMode},{status:423,headers:{'Cache-Control':'no-store'}});
 }
 
+function temporaryDatabaseResponse(){
+ return Response.json({error:'Server sementara belum bisa mengakses data. Silakan coba lagi.'},{status:503,headers:{'Cache-Control':'no-store'}});
+}
+
 async function handlers(req:Request){
 let requestBody:any=null;
 if(req.method==='POST'){
@@ -116,7 +120,10 @@ if(req.method==='POST'){
  requestBody=JSON.parse(body);
 }
 const authentication=actor(req);
-const identity=await authentication.catch(()=>null);
+const identity=await authentication.catch(error=>{
+ if(error?.name==='CbtDatabaseError')throw error;
+ return null;
+});
 const studentAction=['preview','enter','answer','saveAnswers','submit','exitExam','securityLock','requestUnlock','heartbeat','tokenDashboard'].includes(requestBody?.action);
 const demo=identity?.staff ? !!identity.staff.demo : studentAction?String(requestBody.token||'').startsWith('DEMO-'):false;
 const db=()=>{if(!env.DB)throw new Error('Database belum tersedia');return demo?{prepare:(q:string)=>env.DB!.prepare(q.replace(/\brecords\b/g,'demo_records').replace(/\battempts\b/g,'demo_attempts')),batch:(q:any[])=>env.DB!.batch(q)}:env.DB};
@@ -573,7 +580,7 @@ async function studentOverview(studentId:string,studentMenu?:string|null,history
    const order=new Map(selectedAttempts.map((a,index)=>[a.examId,index]));
    schedules.sort((a,b)=>order.get(a.id)!-order.get(b.id)!);
  }
- return Response.json({student,studentPortal:true,studentMenu,demo,studentHistory,exams:schedules,attempts:selectedAttempts.map((a:any)=>({id:a.id,examId:a.examId,status:a.status==='Mengerjakan'&&!a.pausedAt&&Date.now()>=a.deadline?'Dikumpulkan':a.status,published:!!a.published,score:a.published&&(!studentMenu||resultsOnly)?a.score:null,submittedAt:a.submittedAt,publishedAt:a.publishedAt,graded:!!a.graded,resetCount:a.resetCount||0,pauseUntil:a.pauseUntil,securityLocked:!!a.securityLocked,pausedAt:a.pausedAt,deadline:a.deadline}))},{headers:{'Cache-Control':'no-store'}});
+ return Response.json({student,studentPortal:true,studentMenu,demo,studentHistory,serverNow:Date.now(),exams:schedules,attempts:selectedAttempts.map((a:any)=>({id:a.id,examId:a.examId,status:a.status==='Mengerjakan'&&!a.pausedAt&&Date.now()>=a.deadline?'Dikumpulkan':a.status,published:!!a.published,score:a.published&&(!studentMenu||resultsOnly)?a.score:null,submittedAt:a.submittedAt,publishedAt:a.publishedAt,graded:!!a.graded,resetCount:a.resetCount||0,pauseUntil:a.pauseUntil,securityLocked:!!a.securityLocked,pausedAt:a.pausedAt,deadline:a.deadline}))},{headers:{'Cache-Control':'no-store'}});
 }
 async function monitoringProgress(staff:any,examId:string,withParticipants:boolean){
  const exam=await get(examId);
@@ -1233,7 +1240,7 @@ const row:any=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(b.id)
 }
 else if(b.action==='saveStaff'){const input=b.data;if(staff.role!=='Super Admin'&&!(staff.role==='Admin Unit'&&input.role==='Guru'&&input.unit===staff.unit))fail('Akses pengelola tidak diizinkan.');const s={year:period.year,niy:String(input.niy||''),name:String(input.name||''),email:String(input.email||'').trim(),role:input.role,unit:input.unit,subject:String(input.subject||''),subjectId:'',gender:String(input.gender||''),permission:input.role==='Guru'?'Full akses':input.permission,assignments:Array.isArray(input.assignments)?input.assignments:[]};if(!s.name.trim())fail('Isi nama pengelola.');if(!s.email&&s.role==='Guru')s.email=(s.niy||id())+'@teacher.local';if(!s.email?.includes('@')||!['Super Admin','Admin Unit','Guru'].includes(s.role))fail('Email atau peran tidak valid.');if(!['Full akses','Upload dan koreksi','Koreksi saja'].includes(s.permission))fail('Hak akses tidak valid.');for(const task of s.assignments){if(s.role==='Guru'&&task.unit!==s.unit)fail('Unit penugasan harus sama dengan unit utama guru.');task.subject=(await subjectFor(task.unit,task.subject)).name;if(!Array.isArray(task.classes))fail('Penugasan kelas tidak valid.');if(task.classes.includes('__NONE__'))fail('Pilih minimal satu kelas atau centang Semua kelas.');if(staff.role==='Admin Unit'&&task.unit!==staff.unit)fail('Penugasan di luar unit.');const classes=await all('class');if(task.classes.some((n:string)=>!classes.some((c:any)=>c.unit===task.unit&&c.year===period.year&&c.name===n)))fail('Pilih kelas dari master.');}if(s.role==='Guru'){s.subject=s.assignments[0]?.subject||s.subject;if(s.subject){const sub=await subjectFor(s.unit,s.subject);s.subjectId=sub.id;s.subject=sub.name;}}const people=await all('staff');const existing=input.id?people.find((x:any)=>x.id===input.id):people.find((x:any)=>(s.niy&&x.niy===s.niy&&x.unit===s.unit)||x.email.toLowerCase()===s.email.toLowerCase()||(!s.niy&&!input.email&&x.unit===s.unit&&x.name===s.name));if(existing&&!input.email)s.email=existing.email;if(existing&&!s.niy)s.niy=existing.niy||'';if(input.id&&!existing)fail('Guru tidak ditemukan.');if(s.niy&&people.some((p:any)=>p.id!==existing?.id&&String(p.niy||'').toLowerCase()===s.niy.toLowerCase()))fail('NIY sudah digunakan.');if(people.some((x:any)=>x.id!==existing?.id&&x.email.toLowerCase()===s.email.toLowerCase()))fail('Email sudah digunakan.');if(existing&&staff.role==='Admin Unit'&&(existing.role!=='Guru'||existing.unit!==staff.unit))fail('Akun di luar unit.');if(existing?.email.toLowerCase()===user.email.toLowerCase())fail('Akun sendiri tidak dapat diubah di sini.');const staffKey=await put('staff',{...existing,...s,contractNo:existing?.contractNo||String(people.filter((p:any)=>p.role==='Guru'&&p.unit===s.unit).length+1).padStart(3,'0'),disabled:existing?.disabled||false,demo:demo||existing?.demo||false,...(existing?{id:existing.id,version:existing.version}:{})});if(s.role==='Guru'){if(demo){const person=await get(staffKey);await env.DB!.prepare('INSERT INTO records(id,kind,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,version=records.version+1').bind(staffKey,'staff',JSON.stringify({...person,demo:true})).run();}await generatedAccount(await get(staffKey),false,demo);}await audit(staff,'Atur akses pengelola',s.email);}
 else fail('Tindakan tidak dikenal');return Response.json({ok:true});
-}catch(e:any){return Response.json({error:e.message||'Terjadi kesalahan'},{status:400})}}
+}catch(e:any){return e?.name==='CbtDatabaseError'?temporaryDatabaseResponse():Response.json({error:e.message||'Terjadi kesalahan'},{status:400})}}
 
 if(demo&&!await get("catalog-v2"))await ensureCatalog();
 return {GET,POST};
@@ -1252,7 +1259,7 @@ async function readEntry(req:Request){
  const headers={'Cache-Control':'no-store'};
  let account:Awaited<ReturnType<typeof actor>>;
  try{account=await actor(req);}
- catch(error:any){return Response.json({error:error.message},{status:401,headers});}
+ catch(error:any){return error?.name==='CbtDatabaseError'?temporaryDatabaseResponse():Response.json({error:error.message},{status:401,headers});}
  const staff=account.staff;
  if(staff?.disabled||staff?.deletedAt)return Response.json({error:'Akun tidak aktif.'},{status:401,headers});
  if(!staff){
@@ -1265,5 +1272,5 @@ async function readEntry(req:Request){
  ]);
  return Response.json({entry:{name:staff.name,role:staff.role,authMethod:account.authMethod,navigation,...(teacherExamMode?{teacherExamMode}:{})}},{headers});
 }
-export async function GET(req:Request){try{if(new URL(req.url).searchParams.get('entry')==='1')return await readEntry(req);return await (await handlers(req)).GET(req)}catch{return Response.json({error:"Tidak dapat memuat data."},{status:400})}}
-export async function POST(req:Request){try{return await (await handlers(req)).POST(req)}catch{return Response.json({error:"Permintaan tidak valid."},{status:400})}}
+export async function GET(req:Request){try{if(new URL(req.url).searchParams.get('entry')==='1')return await readEntry(req);return await (await handlers(req)).GET(req)}catch(error:any){return error?.name==='CbtDatabaseError'?temporaryDatabaseResponse():Response.json({error:"Tidak dapat memuat data."},{status:400})}}
+export async function POST(req:Request){try{return await (await handlers(req)).POST(req)}catch(error:any){return error?.name==='CbtDatabaseError'?temporaryDatabaseResponse():Response.json({error:"Permintaan tidak valid."},{status:400})}}

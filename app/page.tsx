@@ -215,7 +215,12 @@ useEffect(()=>{
 },[data?.staff?.id,data?.activeYear,modal,studentMode,tab,role,teacherExamMode?.until]);
 useEffect(()=>{if(studentMode||!data?.studentPortal)return;
  const dates=(data.attempts||[]).filter((a:any)=>a.status==='Mengerjakan'&&(!a.pausedAt||a.securityLocked)&&Number.isFinite(a.deadline)).map((a:any)=>a.deadline);
- if(!dates.length)return;const timer=setTimeout(()=>void load(),Math.max(250,Math.min(...dates)-Date.now()+100));return()=>clearTimeout(timer);
+ if(!dates.length)return;
+ const serverNow=Number.isFinite(data.serverNow)?data.serverNow:Date.now();
+ const timer=setTimeout(()=>{
+  if(!menuRequest.current)void load();
+ },Math.max(250,Math.min(...dates)-serverNow+100));
+ return()=>clearTimeout(timer);
 },[data,tab,studentMode]);
 useEffect(()=>{void openEntry();if(new URLSearchParams(location.search).has('siswa'))setStudentMode(true)},[]);
 
@@ -420,7 +425,7 @@ function scheduleSave(delay:number){
  },delay);
 }
 useEffect(()=>cancelSaveTimer,[]);
-async function flush(){if(guardReason.current){if(flushing.current)return;flushing.current=true;try{const a=await api('securityLock',{token,session:session.current,reason:guardReason.current,answers:latestAnswers.current});apply(a);if(a.securityLocked||a.status==='Dikumpulkan'){guardReason.current='';failed.current={};persist(a);}}catch(e:any){setMessage('Halaman terkunci. Menunggu koneksi ke pengawas: '+e.message);}finally{flushing.current=false;}return;}if(exitPending.current){if(flushing.current)return;flushing.current=true;try{const a=await api('exitExam',{token,session:session.current,answers:latestAnswers.current});apply(a);exitPending.current=false;closing.current=false;sessionStorage.removeItem('cbt-active');}catch(e:any){setMessage('Menunggu koneksi untuk mengumpulkan ujian: '+e.message)}finally{flushing.current=false;}return;}if(flushing.current||!Object.keys(failed.current).length||attemptRef.current?.status!=='Mengerjakan'||attemptRef.current.pausedAt)return;
+async function flush(){if(guardReason.current){if(flushing.current)return;flushing.current=true;try{const a=await api('securityLock',{token,session:session.current,reason:guardReason.current,answers:latestAnswers.current});apply(a);if(a.securityLocked||a.status==='Dikumpulkan'){guardReason.current='';failed.current={};persist(a);}}catch(e:any){setMessage('Halaman terkunci. Menunggu koneksi ke pengawas: '+e.message);}finally{flushing.current=false;}return;}if(exitPending.current){if(flushing.current)return;flushing.current=true;try{const a=await api('exitExam',{token,session:session.current,answers:latestAnswers.current});apply(a);exitPending.current=false;closing.current=false;if(a.status==='Dikumpulkan')sessionStorage.removeItem('cbt-active');else persist(a);}catch(e:any){setMessage('Menunggu koneksi untuk mengumpulkan ujian: '+e.message)}finally{flushing.current=false;}return;}if(flushing.current||!Object.keys(failed.current).length||attemptRef.current?.status!=='Mengerjakan'||attemptRef.current.pausedAt)return;
  flushing.current=true;
  cancelSaveTimer();
  try{
@@ -467,7 +472,7 @@ async function flush(){if(guardReason.current){if(flushing.current)return;flushi
 function change(value:string,questionId=attempt.questions[index].id,nextFlags=flags){latestAnswers.current={...latestAnswers.current,[questionId]:value};failed.current[questionId]=value;flagsRef.current=nextFlags;setAnswers(latestAnswers.current);setFlags(nextFlags);persist();setStatus('Tersimpan di perangkat');
  scheduleSave(1500);
 }
-useEffect(()=>{if(!attempt||attempt.status!=='Mengerjakan')return;const retry=()=>{if(!closing.current&&(!autosaveBlocked.current||guardReason.current||exitPending.current))void flush();};window.addEventListener('online',retry);const t=setInterval(()=>{if(saveBufferTimer.current===null||guardReason.current||exitPending.current)retry();},5000+Math.floor(Math.random()*2000));const heartbeat=setInterval(async()=>{if(flushing.current||closing.current||Object.keys(failed.current).length&&!attemptRef.current?.pausedAt)return;flushing.current=true;try{if(!await acquireLock(attempt.id))return;const a=await api('heartbeat',{token,session:session.current,compact:true});apply(a);persist()}catch(e:any){setMessage(e.message);if(e.message.includes('dijeda'))apply({...attemptRef.current,pausedAt:Date.now(),remainingMs:Math.max(0,attemptRef.current.deadline-Date.now()-offset.current),serverNow:Date.now()+offset.current})}finally{flushing.current=false;}},25000+Math.floor(Math.random()*10000));return()=>{clearInterval(t);clearInterval(heartbeat);window.removeEventListener('online',retry)}},[attempt?.id,attempt?.status,token]);
+useEffect(()=>{if(!attempt||attempt.status!=='Mengerjakan')return;const retry=()=>{if(exitPending.current||!closing.current&&(!autosaveBlocked.current||guardReason.current))void flush();};window.addEventListener('online',retry);const t=setInterval(()=>{if(saveBufferTimer.current===null||guardReason.current||exitPending.current)retry();},5000+Math.floor(Math.random()*2000));const heartbeat=setInterval(async()=>{if(flushing.current||closing.current||Object.keys(failed.current).length&&!attemptRef.current?.pausedAt)return;flushing.current=true;try{if(!await acquireLock(attempt.id))return;const a=await api('heartbeat',{token,session:session.current,compact:true});apply(a);persist()}catch(e:any){setMessage(e.message);if(e.message.includes('dijeda'))apply({...attemptRef.current,pausedAt:Date.now(),remainingMs:Math.max(0,attemptRef.current.deadline-Date.now()-offset.current),serverNow:Date.now()+offset.current})}finally{flushing.current=false;}},25000+Math.floor(Math.random()*10000));return()=>{clearInterval(t);clearInterval(heartbeat);window.removeEventListener('online',retry)}},[attempt?.id,attempt?.status,token]);
 async function submit(auto=false){
  if(closing.current||auto&&Date.now()-lastAutoSubmit.current<5000)return;
  if(auto)lastAutoSubmit.current=Date.now();
