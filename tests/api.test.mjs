@@ -438,19 +438,29 @@ const locked=await call('securityLock',{token:securityToken,reason:'hidden',answ
 assert.equal((await call('enter',{token:securityToken})).securityLocked,true);await call('answer',{token:securityToken,questionId:'meet-written',value:'changed'},400);
 assert.equal((await call('heartbeat',{token:securityToken})).securityLocked,true);
 await call('securityLock',{token:securityToken,session:'99999999-9999-4999-a999-999999999999'},400);
-await loginCard(ownerCard);await call('releaseSession',{id:locked.id,reason:'Verified student device'},400);
+const replacementSession='99999999-9999-4999-a999-999999999999';
+await loginCard(ownerCard);
+assert.equal((await call('releaseSession',{id:locked.id,reason:'Verified student device'})).ok,true);
 const resetCode=(await call('generateShared',{examId:securityExam.examId})).token;
 assert.equal(resetCode,fixedToken.token);
 const tokenMenu=()=>routes.GET(new Request('https://cbt.test/api/cbt?menu=Token+ujian&menuVersion=3&year='+encodeURIComponent(meetingPeriod.year),{headers:{cookie}})).then(r=>r.json());
 assert.equal((await tokenMenu()).exams.find(e=>e.id===securityExam.examId).sharedCode,fixedToken.token);
 await loginCard(cardsById[mp[1].id]);
 assert((await call('studentLaunch',{examId:securityExam.examId,code:resetCode})).token);
-await call('requestUnlock',{token:securityToken,code:'WRONG'},400);
-await call('requestUnlock',{token:securityToken,session:'99999999-9999-4999-a999-999999999999'},400);
+await call('heartbeat',{token:securityToken},400);
+await call('requestUnlock',{token:securityToken,session:replacementSession},400);
+const transferred=await call('enter',{token:securityToken,session:replacementSession});
+assert.equal(transferred.securityLocked,true);
+assert.equal(transferred.resetCount,locked.resetCount);
+assert.equal(transferred.deadline,locked.deadline);
+assert.equal(transferred.answers['meet-written'],'Co');
+await call('heartbeat',{token:securityToken},400);
+await call('requestUnlock',{token:securityToken},400);
+await call('requestUnlock',{token:securityToken,session:replacementSession,code:'WRONG'},400);
 for(let used=1;used<=3;used++){
  const requestUnlock=()=>routes.POST(new Request('https://cbt.test/api/cbt',{
    method:'POST',headers:{origin:'https://cbt.test',cookie},
-   body:JSON.stringify({action:'requestUnlock',token:securityToken,session:'11111111-1111-4111-a111-111111111111'}),
+   body:JSON.stringify({action:'requestUnlock',token:securityToken,session:replacementSession}),
  }));
  const responses=await Promise.all([requestUnlock(),requestUnlock()]);
  assert.deepEqual(responses.map(response=>response.status).sort(),[200,400]);
@@ -459,18 +469,18 @@ for(let used=1;used<=3;used++){
  assert.equal(unlocked.securityLocked,false);
  assert(!unlocked.pausedAt);
  assert.equal(unlocked.answers['meet-written'],'Co');
- await call('requestUnlock',{token:securityToken},400);
+ await call('requestUnlock',{token:securityToken,session:replacementSession},400);
  if(used<3){
-   const nextLock=await call('securityLock',{token:securityToken,reason:'hidden'});
+   const nextLock=await call('securityLock',{token:securityToken,session:replacementSession,reason:'hidden'});
    assert.equal(nextLock.securityLocked,true);
    assert.equal(nextLock.resetCount,used);
  }
 }
-const repeatedViolation=await call('securityLock',{token:securityToken,reason:'hidden',answers:{'meet-written':'Co final'}});
+const repeatedViolation=await call('securityLock',{token:securityToken,session:replacementSession,reason:'hidden',answers:{'meet-written':'Co final'}});
 assert.equal(repeatedViolation.status,'Dikumpulkan');
 assert.equal(repeatedViolation.answers['meet-written'],'Co final');
 assert.equal(repeatedViolation.resetCount,3);
-await call('requestUnlock',{token:securityToken},400);
+await call('requestUnlock',{token:securityToken,session:replacementSession},400);
 await loginCard(ownerCard);
 assert(!(await tokenMenu()).exams.some(e=>e.id===securityExam.examId));
 const ended=await record(securityExam.examId);
