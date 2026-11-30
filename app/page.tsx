@@ -41,13 +41,14 @@ async function api(action:string,data:any={}){
    throw Object.assign(Error('Koneksi terputus saat menyimpan jawaban.'),{retryable:true});
  });
  const temporaryStatus=response.status===408||response.status===429||response.status>=500;
- const result:any=await response.json().catch(error=>{
-   if(!autosave)throw error;
+ const result:any=await response.json().catch(()=>null);
+ if(!result||typeof result!=='object'||Array.isArray(result)){
    const expired=response.status===401||response.status===403;
-   throw Object.assign(Error(expired?'Sesi ujian tidak tersedia. Masuk kembali atau hubungi pengawas.':'Server belum bisa mengonfirmasi penyimpanan.'),{
-     retryable:temporaryStatus||response.ok&&error instanceof TypeError,
-   });
- });
+   const message=expired
+     ?'Sesi tidak dapat diverifikasi. Jika sedang ujian, tetap di halaman ini dan hubungi pengawas.'
+     :autosave?'Server belum bisa mengonfirmasi penyimpanan.':'Respons server belum dapat dibaca. Coba lagi.';
+   throw Object.assign(Error(message),{retryable:autosave&&(temporaryStatus||response.ok)});
+ }
  if(!response.ok){
    const retryable=autosave&&(temporaryStatus||response.status===400&&[
      'Operasi database gagal. Muat ulang dan coba kembali.',
