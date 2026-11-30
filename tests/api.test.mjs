@@ -6,10 +6,15 @@ import {DatabaseSync} from 'node:sqlite';
 const sql=new DatabaseSync(':memory:');sql.exec(fs.readFileSync('database/schema.sql','utf8'));
 let queryReads=[];
 let failSessionRead=false;
+let failFollowupTokenRead=false;
 function statement(query,values=[]){return {bind(...args){return statement(query,args)},async first(){
  if(failSessionRead&&query==='SELECT * FROM records WHERE id=?'&&String(values[0]).startsWith('session-')){
   failSessionRead=false;
   throw Object.assign(new Error('Simulated connection failure'),{name:'CbtDatabaseError'});
+ }
+ if(failFollowupTokenRead&&query==='SELECT * FROM records WHERE id=?'&&String(values[0]).startsWith('shared-followup-')){
+  failFollowupTokenRead=false;
+  throw Object.assign(new Error('Simulated token setup failure'),{name:'CbtDatabaseError'});
  }
  return sql.prepare(query).get(...values)||null
 },async all(){queryReads.push({query,values});return {results:sql.prepare(query).all(...values)}},async run(){const r=sql.prepare(query).run(...values);return {meta:{changes:r.changes}}}}}
@@ -422,7 +427,16 @@ console.log('PASS: meeting 29 October student exclusions, unit options, per-subj
 // The shared code remains fixed, while the private attempt stays bound to one device.
 await loginCard(ownerCard);
 const securityWindow={start:new Date(Date.now()-1000).toISOString(),end:new Date(Date.now()+3600000).toISOString()};
-const securityExam=await call('retake',{reason:'Pengawas menyetujui ujian ulang',id:fa.id,confirmDelete:true,...securityWindow});
+const unfinished=JSON.parse(sql.prepare('SELECT data FROM attempts WHERE id=?').get(fa.id).data);
+unfinished.status='Mengerjakan';
+unfinished.deadline=Date.now()-1000;
+sql.prepare('UPDATE attempts SET data=?,version=version+1 WHERE id=?').run(JSON.stringify(unfinished),fa.id);
+const retryRetake={reason:'Pengawas menyetujui ujian ulang',id:fa.id,examId:unfinished.examId,studentId:unfinished.studentId,confirmDelete:true,...securityWindow};
+failFollowupTokenRead=true;
+await call('retake',retryRetake,503);
+const securityExam=await call('retake',retryRetake);
+assert.equal((await call('retake',retryRetake)).token,securityExam.token);
+assert.equal(sql.prepare('SELECT count(*) AS n FROM attempts WHERE exam_id=?').get(securityExam.examId).n,1);
 const fixedToken=await call('viewShared',{examId:securityExam.examId});assert.equal(fixedToken.expiresAt,Date.parse(securityWindow.end));assert.equal(fixedToken.token,(await call('viewShared',{examId:securityExam.examId})).token);
 await loginCard(cardsById[mp[1].id]);const securityToken=(await call('studentLaunch',{examId:securityExam.examId,code:fixedToken.token})).token;
 const securityAttempt=await call('enter',{token:securityToken});assert.equal(securityAttempt.exam.browserGuard,true);
@@ -454,8 +468,13 @@ assert.equal((await call('enter',{token:securityToken})).securityLocked,true);aw
 assert.equal((await call('heartbeat',{token:securityToken})).securityLocked,true);
 await call('securityLock',{token:securityToken,session:'99999999-9999-4999-a999-999999999999'},400);
 const replacementSession='99999999-9999-4999-a999-999999999999';
+await loginCard({...teacherRecoveryCard,password:'meeting-teacher-private-123'});
+await call('releaseSession',{id:locked.id,reason:'Verified student device',period:meetingPeriod},400);
 await loginCard(ownerCard);
-assert.equal((await call('releaseSession',{id:locked.id,reason:'Verified student device'})).ok,true);
+await call('saveDuties',{examId:securityExam.examId,duties:[{staffId:roleTeacher.id,role:'proctor'}]});
+await loginCard({...teacherRecoveryCard,password:'meeting-teacher-private-123'});
+assert.equal((await call('releaseSession',{id:locked.id,reason:'Verified student device',period:meetingPeriod})).ok,true);
+await loginCard(ownerCard);
 const resetCode=(await call('generateShared',{examId:securityExam.examId})).token;
 assert.equal(resetCode,fixedToken.token);
 const tokenMenu=()=>routes.GET(new Request('https://cbt.test/api/cbt?menu=Token+ujian&menuVersion=3&year='+encodeURIComponent(meetingPeriod.year),{headers:{cookie}})).then(r=>r.json());
@@ -552,7 +571,7 @@ Date.now=()=>pausedRev6.pauseUntil+1;
 const resumedRev6=await call('heartbeat',{token:rev6Token});assert(!resumedRev6.pausedAt);assert.equal(resumedRev6.deadline,rev6Start.deadline+60000);assert.equal(resumedRev6.submitAfter,rev6Start.submitAfter+60000);Date.now=originalNow;
 assert.equal((await call('heartbeat',{token:rev6Token})).deadline,resumedRev6.deadline);
 await loginCard(ownerCard);assert((await state(meetingPeriod)).attempts.find(a=>a.id===rev6Start.id).actionNotes.some(n=>n.reason==='Siswa menunggu jaringan pulih'));
-console.log('PASS: Three unlocks, wrong code/device denied, unlock count persisted, fourth violation auto-submits latest answers, no proctor reset bypass, mandatory retake reason, fresh retake allowance, timed pause blocks answers/early resume, resumes exactly once and preserves notes.');
+console.log('PASS: Three unlocks, wrong code/device denied, unlock count persisted, fourth violation auto-submits latest answers, assigned proctor transfer, unauthorized transfer denied, mandatory retake reason, fresh retake allowance, timed pause blocks answers/early resume, resumes exactly once and preserves notes.');
 
 console.log('PASS: Fixed schedule token after 15 minutes, schedule expiry, bound sessions, inline token visibility and completed-exam filtering.');
 
