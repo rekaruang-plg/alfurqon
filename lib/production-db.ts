@@ -73,7 +73,7 @@ async function execute(statements: Statement[]) {
       if(writes&&['40001','40P01'].includes(e.code)&&attempt<4)continue;
       if(!process.env.DATABASE_URL)throw new Error('Database production belum dikonfigurasi.');
       console.error('CBT database operation failed',{code:String(e.code||'connection')});
-      throw new Error('Operasi database gagal. Muat ulang dan coba kembali.');
+      throw Object.assign(new Error('Operasi database gagal. Muat ulang dan coba kembali.'),{name:'CbtDatabaseError'});
     }
   }
 }

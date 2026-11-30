@@ -5,7 +5,14 @@ import ts from 'typescript';
 import {DatabaseSync} from 'node:sqlite';
 const sql=new DatabaseSync(':memory:');sql.exec(fs.readFileSync('database/schema.sql','utf8'));
 let queryReads=[];
-function statement(query,values=[]){return {bind(...args){return statement(query,args)},async first(){return sql.prepare(query).get(...values)||null},async all(){queryReads.push({query,values});return {results:sql.prepare(query).all(...values)}},async run(){const r=sql.prepare(query).run(...values);return {meta:{changes:r.changes}}}}}
+let failSessionRead=false;
+function statement(query,values=[]){return {bind(...args){return statement(query,args)},async first(){
+ if(failSessionRead&&query==='SELECT * FROM records WHERE id=?'&&String(values[0]).startsWith('session-')){
+  failSessionRead=false;
+  throw Object.assign(new Error('Simulated connection failure'),{name:'CbtDatabaseError'});
+ }
+ return sql.prepare(query).get(...values)||null
+},async all(){queryReads.push({query,values});return {results:sql.prepare(query).all(...values)}},async run(){const r=sql.prepare(query).run(...values);return {meta:{changes:r.changes}}}}}
 const DB={prepare:statement,async batch(items){sql.exec('BEGIN');try{const r=[];for(const item of items)r.push(await item.run());sql.exec('COMMIT');return r}catch(e){sql.exec('ROLLBACK');throw e}}};
 let user={userId:'owner',email:'qa@example.test',displayName:'QA Admin',fullName:null};
 function evaluate(source,vars){const js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;const box={exports:{},crypto,Response,Request,URL,TextEncoder,TextDecoder,Date,console,...vars};vm.runInNewContext(js,box);return box.exports}
@@ -419,6 +426,14 @@ const securityExam=await call('retake',{reason:'Pengawas menyetujui ujian ulang'
 const fixedToken=await call('viewShared',{examId:securityExam.examId});assert.equal(fixedToken.expiresAt,Date.parse(securityWindow.end));assert.equal(fixedToken.token,(await call('viewShared',{examId:securityExam.examId})).token);
 await loginCard(cardsById[mp[1].id]);const securityToken=(await call('studentLaunch',{examId:securityExam.examId,code:fixedToken.token})).token;
 const securityAttempt=await call('enter',{token:securityToken});assert.equal(securityAttempt.exam.browserGuard,true);
+failSessionRead=true;
+await call('saveAnswers',{token:securityToken,answers:{'meet-written':'Retry draft'}},503);
+assert.equal((await call('saveAnswers',{token:securityToken,answers:{'meet-written':'Retry accepted'}})).status,'Mengerjakan');
+failSessionRead=true;
+assert.equal((await routes.GET(new Request('https://cbt.test/api/cbt?entry=1',{headers:{cookie}}))).status,503);
+assert.equal((await routes.GET(new Request('https://cbt.test/api/cbt?entry=1',{headers:{cookie}}))).status,200);
+assert(Number.isFinite((await state()).serverNow));
+
 await call('studentLaunch',{examId:securityExam.examId,code:fixedToken.token},400);
 assert.equal((await call('heartbeat',{token:securityToken})).status,'Mengerjakan');
 await call('heartbeat',{token:securityToken,session:'99999999-9999-4999-a999-999999999999'},400);
