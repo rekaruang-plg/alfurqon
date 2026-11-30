@@ -328,7 +328,10 @@ if(!data){
  if(entry){
    const student=entry.role==='Siswa';
    const menus=student?['Jadwal ujian']:entry.role==='Guru'
-     ?teacherExamMode?(teacherExamMode.home==='Token ujian'?['Token ujian','Monitoring','Jadwal ujian']:['Jadwal ujian']):['Jadwal ujian','Buat soal','Bank soal','Token ujian','Koreksi & nilai','Monitoring'].filter(menu=>!teacherMenuAccess[menu]||entry.navigation?.[teacherMenuAccess[menu]])
+     ?(teacherExamMode
+       ?['Jadwal ujian','Token ujian','Monitoring']
+       :['Jadwal ujian','Buat soal','Bank soal','Token ujian','Koreksi & nilai','Monitoring'])
+       .filter(menu=>!teacherMenuAccess[menu]||entry.navigation?.[teacherMenuAccess[menu]])
      :['Jadwal ujian','Token ujian','Monitoring','Koreksi & nilai','Bank soal','Dashboard'];
    return <main className="setup"><section className="panel login-card">
      <SchoolLogo/><h1>{student?'Ruang ujian siswa':'Ruang pengelola'}</h1>
@@ -338,6 +341,7 @@ if(!data){
      {loading&&<p role="status">Memuat menu…</p>}
      {error&&<p role="alert">{error}</p>}
      <div className="dialog-actions" style={{flexWrap:'wrap'}}>{menus.map(menu=><button key={menu} type="button" className={menu==='Jadwal ujian'?'primary':''} disabled={loading} onClick={()=>selectMenu(menu)}>{menu}</button>)}</div>
+     {entry.role==='Guru'&&<button type="button" disabled={loading} onClick={()=>void openEntry()}>Perbarui menu</button>}
      <button type="button" onClick={async()=>{try{await auth('logout');menuRequest.current?.abort();setLoading(false);setEntry(null);setError('');if(entry.authMethod==='chatgpt')location.href='/signout-with-chatgpt?return_to=/';}catch(e:any){setError(e.message||'Gagal keluar.');}}}>Keluar</button>
    </section></main>;
  }
