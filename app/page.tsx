@@ -214,7 +214,12 @@ useEffect(()=>{
 },[data?.staff?.id,data?.activeYear,modal,studentMode,tab,role,teacherExamMode?.until]);
 useEffect(()=>{if(studentMode||!data?.studentPortal)return;
  const dates=(data.attempts||[]).filter((a:any)=>a.status==='Mengerjakan'&&(!a.pausedAt||a.securityLocked)&&Number.isFinite(a.deadline)).map((a:any)=>a.deadline);
- if(!dates.length)return;const timer=setTimeout(()=>void load(),Math.max(250,Math.min(...dates)-Date.now()+100));return()=>clearTimeout(timer);
+ if(!dates.length)return;
+ const timer=setTimeout(()=>{
+  // An interactive menu request already refreshes the current attempt statuses.
+  if(!menuRequest.current)void load();
+ },Math.max(250,Math.min(...dates)-Date.now()+100));
+ return()=>clearTimeout(timer);
 },[data,tab,studentMode]);
 useEffect(()=>{void openEntry();if(new URLSearchParams(location.search).has('siswa'))setStudentMode(true)},[]);
 
