@@ -5,6 +5,7 @@ import path from 'node:path';
 const seen=new Map();
 const splitAttemptQuestions=process.argv.includes('--split-attempt-questions');
 const sharedAttemptQuestions=process.argv.includes('--share-attempt-questions');
+const teacherExamMode=process.argv.includes('--teacher-exam-mode');
 function visit(file){
  const name=file.replace(/\.ts$/,'.js');if(seen.has(name)) return name;
  let src=fs.readFileSync(file,'utf8');
@@ -16,7 +17,7 @@ function visit(file){
      .replace(/ssl: process\.env\.DATABASE_CA_CERT.*?'verify-full'/,"")
      .replace('let pool:',"let vault:Promise<string>|undefined;function loadVault(){return vault??=(async()=>{const [row]=await connection().unsafe(\"select value from cbt.runtime_secrets where name='token-vault'\");if(!/^[a-f0-9]{64}$/.test(row?.value??''))throw Error('Vault unavailable');return row.value;})().catch(error=>{vault=undefined;throw error;});}\nlet pool:")
      .replace('return process.env.TOKEN_VAULT_KEY','return loadVault()')
-     .replace("process.env.CBT_TEACHER_EXAM_MODE==='1'","true")
+     .replace("process.env.CBT_TEACHER_EXAM_MODE==='1'",String(teacherExamMode))
      .replace("process.env.CBT_SPLIT_ATTEMPT_QUESTIONS==='1'","(Deno.env.get('CBT_SPLIT_ATTEMPT_QUESTIONS') ?? '"+(splitAttemptQuestions?'1':'0')+"')==='1'")
      .replace("process.env.CBT_SHARED_ATTEMPT_QUESTIONS==='1'","(Deno.env.get('CBT_SHARED_ATTEMPT_QUESTIONS') ?? '"+(sharedAttemptQuestions?'1':'0')+"')==='1'")
      .replace(/process\.env\.(WORD_CONVERTER_\w+)/g,"Deno.env.get('$1')");
