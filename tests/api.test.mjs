@@ -983,6 +983,23 @@ console.log('PASS: Rev6 super admin sees three units, each unit admin only its u
  const expired=(await read({detail:'gradeExam',id:examId})).attempts[0];
  assert.equal(expired.timedOut,true);
  assert.deepEqual(expired.points,{earned:6.5,maximum:10,provisional:true});
+ const pauseAt=now-30_000, expiredDeadline=now-2_000;
+ const pausedTransfer={...weightedAttempt,status:'Mengerjakan',deadline:expiredDeadline,pausedAt:pauseAt};
+ setAttempt.run(JSON.stringify({...pausedTransfer,deadline:now+60000}),JSON.stringify(weighted),attemptId);
+ await read({detail:'gradeExam',id:examId},409);
+ setAttempt.run(JSON.stringify({...pausedTransfer,pauseUntil:now+60000}),JSON.stringify(weighted),attemptId);
+ await read({detail:'gradeExam',id:examId},409);
+ setAttempt.run(JSON.stringify(pausedTransfer),JSON.stringify(weighted),attemptId);
+ const pausedExpired=(await read({detail:'gradeExam',id:examId})).attempts[0];
+ assert.equal(pausedExpired.status,'Dikumpulkan');
+ assert.equal(pausedExpired.submittedAt,now-1_000);
+ assert.deepEqual(pausedExpired.points,{earned:6.5,maximum:10,provisional:true});
+ assert.equal(JSON.parse(sql.prepare('SELECT data FROM attempts WHERE id=?').get(attemptId).data).status,'Mengerjakan');
+ await read({detail:'grade',id:attemptId});
+ const settledPause=JSON.parse(sql.prepare('SELECT data FROM attempts WHERE id=?').get(attemptId).data);
+ assert.equal(settledPause.status,'Dikumpulkan');
+ assert.deepEqual(settledPause.answers,weightedAttempt.answers);
+
  await writeRecord(examId,'exam',schedule);
  setAttempt.run(JSON.stringify(grade),null,attemptId);
  user={email:'r6-admin-smp@test.invalid',displayName:'Admin SMP'};
