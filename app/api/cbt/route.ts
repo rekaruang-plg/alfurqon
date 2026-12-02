@@ -470,6 +470,151 @@ function alignGradingKeys(attempt:any,bank:any){
  if(changed){attempt.graded=false;delete attempt.score;}
  return changed;
 }
+function withGradingPoints(questions:Question[]|undefined, overrides:Record<string,number>|undefined):Question[]{
+ if(!questions||!overrides)return questions||[];
+ return questions.map(q=>Object.hasOwn(overrides,q.id)?{...q,points:overrides[q.id]}:q);
+}
+
+async function gradingRows(examId:string,bankId:string|undefined,now:number,examEnd:string){
+ const questionSource="COALESCE(NULLIF(score_attempt.question_data,'null'),json_extract(score_attempt.data,'$.questions'))";
+ const [bank,{results}]=await Promise.all([
+   bankId?db().prepare("SELECT version,"+scoreQuestionsSQL("score_bank.data,'$.questions'")+" AS scoring_questions FROM records AS score_bank WHERE id=? AND kind='bank'").bind(bankId).first():null,
+   db().prepare("SELECT id,student_id,version,json_remove(data,'$.questions','$.grades','$.questionOrder','$.answers','$.flags','$.sessionHash') AS summary,"
+     +scoreQuestionsSQL(questionSource)+" AS scoring_questions,json_extract(data,'$.answers') AS scoring_answers,json_extract(data,'$.grades') AS scoring_grades FROM attempts AS score_attempt WHERE exam_id=?").bind(examId).all(),
+ ]);
+ const bankQuestions=bank?{questions:JSON.parse(bank.scoring_questions||'[]') as Question[]}:undefined;
+ const summaries=results.map((row:any)=>({row,attempt:JSON.parse(row.summary)}));
+ const running=summaries.some(({attempt})=>attempt.status==='Mengerjakan'&&gradingCutoff(attempt,now,examEnd)===undefined);
+ if(running)return {running,bankQuestions,bankVersion:bank?.version,rows:[]};
+ const usesSharedQuestions=summaries.some(({attempt})=>attempt.sharedQuestions);
+ const shared=usesSharedQuestions
+   ?await db().prepare("SELECT "+scoreQuestionsSQL("score_bank.data,'$.questions'")+" AS scoring_questions FROM records AS score_bank WHERE id=? AND kind='snapshot'").bind('snapshot-'+examId).first()
+   :null;
+ const sharedQuestions:Question[]=JSON.parse(String(shared?.scoring_questions||'[]'));
+ if(usesSharedQuestions&&!sharedQuestions.length)fail('Salinan paket soal ujian tidak tersedia.');
+ const rows=summaries.map(({row,attempt})=>{
+   const original=attempt.sharedQuestions
+     ?applyQuestionKeyOverrides(sharedQuestions,attempt.questionKeyOverrides)
+     :JSON.parse(row.scoring_questions||'[]') as Question[];
+   return {row,attempt,questions:withGradingPoints(original,attempt.gradingPointOverrides),
+     answers:JSON.parse(row.scoring_answers||'{}')||{},grades:JSON.parse(row.scoring_grades||'{}')||{}};
+ });
+ return {running,bankQuestions,bankVersion:bank?.version,rows};
+}
+
+async function reviseExamPoints(staff:any, request:any){
+ const exam=await get(request.examId);
+ if(!exam||exam._kind!=='exam'||exam.deletedAt||!inPeriod(exam))fail('Jadwal tidak ditemukan.');
+ requireExam(staff,exam,'grade');
+ const now=Date.now();
+ if(!(Date.parse(exam.end)<=now))fail('Revisi poin tersedia setelah ujian berakhir.');
+ const {running,bankQuestions,bankVersion,rows}=await gradingRows(exam.id,exam.bankId,now,exam.end);
+ if(running)fail('Masih ada siswa yang mengerjakan. Coba lagi setelah waktu mereka habis.');
+ const finished=rows.flatMap(item=>{
+   const {attempt}=item;
+   if(attempt.status==='Dikumpulkan')return [{...item,cutoff:undefined as number|undefined}];
+   if(attempt.status!=='Mengerjakan')return [];
+   const cutoff=gradingCutoff(attempt,now,exam.end);
+   return cutoff===undefined?[]:[{...item,cutoff}];
+ });
+ if(!finished.length)fail('Belum ada jawaban yang dapat dikoreksi.');
+ const published=finished.filter(({attempt})=>jsonFlag(attempt.published)).length;
+ const applying=request.action==='applyPointRevision';
+ if(!applying&&!request.questionId){
+   const snapshotOrder=await gradingQuestionOrder(exam);
+   const order=snapshotOrder.length?snapshotOrder:(bankQuestions?.questions||[]).map(q=>q.id);
+   const questions=order.flatMap((id,index)=>{
+     const q=finished[0].questions.find(q=>q.id===id);
+     if(!q||!finished.every(item=>item.questions.some(other=>other.id===id&&other.points===q.points)))return [];
+     return [{id,number:index+1,points:q.points,type:q.type}];
+   });
+   return Response.json({questions,published},{headers:{'Cache-Control':'no-store'}});
+ }
+ const questionId=request.questionId;
+ const nextPoints=request.points;
+ if(typeof questionId!=='string'||typeof nextPoints!=='number'||!Number.isFinite(nextPoints)||nextPoints<=0||nextPoints>1_000_000)fail('Isi poin maksimal lebih dari 0 dan paling banyak 1.000.000.');
+ const snapshotOrder=await gradingQuestionOrder(exam);
+ const order=snapshotOrder.length?snapshotOrder:(bankQuestions?.questions||[]).map(q=>q.id);
+ const position=order.indexOf(questionId);
+ const oldPoints=finished[0].questions.find(q=>q.id===questionId)?.points;
+ if(position<0||!Number.isFinite(oldPoints)||!finished.every(item=>item.questions.some(q=>q.id===questionId&&q.points===oldPoints)))fail('Soal atau poin awal tidak sama untuk semua peserta pada jadwal ini.');
+ if(oldPoints===nextPoints)fail('Poin maksimal masih sama.');
+ const versions=rows.map(({row})=>[row.id,row.version]).sort((a,b)=>String(a[0]).localeCompare(String(b[0])));
+ const previewKey=await hash(JSON.stringify([exam.id,exam.version,bankVersion,questionId,nextPoints,versions]));
+ if(applying&&request.previewKey!==previewKey)fail('Data nilai berubah. Buat pratinjau baru.');
+ if(applying&&published&&request.reopenPublished!==true)fail('Buka koreksi ulang untuk nilai yang sudah terbit sebelum menerapkan revisi.');
+ const revision={number:position+1,oldPoints,nextPoints,at:now,count:finished.length,key:id()};
+ const changes=finished.map(({row,attempt,questions,answers,grades,cutoff})=>{
+   const beforeScore=attempt.score??null;
+   const scoring={...attempt,questions,answers,grades:cutoff===undefined?grades:mark(questions,answers),status:'Dikumpulkan',published:false};
+   const keysChanged=alignGradingKeys(scoring,bankQuestions);
+   const q=scoring.questions.find((item:Question)=>item.id===questionId)!;
+   const revised={...q,points:nextPoints};
+   const oldAutomatic=mark([q],answers)[q.id];
+   const newAutomatic=mark([revised],answers)[q.id];
+   const stored=scoring.grades[q.id];
+   const pending=new Set<string>(attempt.pointReview||[]);
+   const teacherValue=editableGrade(q)&&!!(attempt.correctedAt||attempt.graded||attempt.published)&&stored!=null&&stored!==''&&
+     (written(q)||q.manualGrading||Number(stored)!==oldAutomatic);
+   const updatedGrades={...scoring.grades,[q.id]:teacherValue?stored:newAutomatic};
+   if(teacherValue&&Number(stored)>nextPoints)pending.add(q.id);
+   else pending.delete(q.id);
+   const revisedQuestions=scoring.questions.map((item:Question)=>item.id===q.id?revised:item);
+   const fullyScored=revisedQuestions.every((item:Question)=>{
+     if(!editableGrade(item))return true;
+     const value=updatedGrades[item.id];
+     return !!attempt.correctedAt&&value!=null&&value!==''&&Number(value)>=0&&Number(value)<=item.points;
+   });
+   const ready=!pending.size&&(scoring.graded||!keysChanged&&fullyScored);
+   const maximum=revisedQuestions.reduce((sum:number,item:Question)=>sum+item.points,0);
+   const total=revisedQuestions.reduce((sum:number,item:Question)=>sum+Number(updatedGrades[item.id]??0),0);
+   const score=ready?Math.round(total/maximum*10000)/100:null;
+   const patch={
+     ...(cutoff===undefined?{}:{status:'Dikumpulkan',timedOut:true,submittedAt:cutoff,exitReason:'Waktu ujian berakhir',
+       securityLocked:null,securityReason:null,pausedAt:null,pauseUntil:null,remainingMs:null,remainingSubmitMs:null}),
+     gradingPointOverrides:{...attempt.gradingPointOverrides,[q.id]:nextPoints},
+     grades:updatedGrades,graded:!!ready,score,published:false,publishedAt:null,
+     pointReview:[...pending],pointRevision:{...revision,beforeScore},
+     answeredCount:Object.values(answers).filter(Boolean).length,answeredCountVersion:row.version+1,
+   };
+   return {id:row.id,patch};
+ });
+ const needsReview=changes.filter(({patch})=>patch.pointReview.length).length;
+ if(!applying)return Response.json({
+   previewKey,number:position+1,oldPoints,nextPoints,count:finished.length,published,needsReview,
+   changedScores:changes.filter(({patch})=>patch.pointRevision.beforeScore!==patch.score).length,
+ },{headers:{'Cache-Control':'no-store'}});
+
+ const byId=new Map(changes.map(({id,patch})=>[id,patch]));
+ const revisions=versions.map(([id,version])=>({id,version,patch:byId.get(id)??null}));
+ // Apply to the class in one statement. Every attempt version must still match the preview.
+ const update=db().prepare(`
+WITH point_changes AS MATERIALIZED (
+ SELECT json_extract(value,'$.id') AS id, json_extract(value,'$.version') AS version,
+        json_extract(value,'$.patch') AS patch FROM json_each(?)
+), checked AS MATERIALIZED (
+ SELECT COUNT(*) AS count FROM attempts AS current_attempt
+ JOIN point_changes ON point_changes.id=current_attempt.id AND point_changes.version=current_attempt.version
+ WHERE current_attempt.exam_id=?
+)
+UPDATE attempts SET data=json_patch(data,point_changes.patch),version=attempts.version+1
+FROM point_changes WHERE attempts.id=point_changes.id AND attempts.exam_id=? AND point_changes.patch IS NOT NULL
+ AND (SELECT count FROM checked)=?
+ AND (SELECT COUNT(*) FROM attempts WHERE exam_id=?)=?
+ AND EXISTS(SELECT 1 FROM records WHERE id=? AND version=?)
+ AND (?='' OR EXISTS(SELECT 1 FROM records WHERE id=? AND version=?))
+`).bind(JSON.stringify(revisions),exam.id,exam.id,versions.length,exam.id,versions.length,
+   exam.id,exam.version,bankVersion==null?'':exam.bankId,exam.bankId||'',bankVersion??0);
+ const log=db().prepare(`INSERT INTO records(id,kind,data) SELECT ?,?,?
+ WHERE EXISTS(SELECT 1 FROM attempts WHERE id=? AND json_extract(data,'$.pointRevision.key')=?)`).bind(
+   id(),'audit',JSON.stringify({actor:staff.email,unit:exam.unit,at:new Date(now).toISOString(),
+     action:'Revisi poin maksimal',target:`${exam.title} · ${exam.className} · soal ${position+1} · ${oldPoints} → ${nextPoints} · ${finished.length} siswa`}),
+   changes[0].id,revision.key);
+ const [result]=await db().batch([update,log]);
+ if(result.meta.changes!==finished.length)fail('Data berubah. Buka pratinjau baru sebelum menerapkan revisi.');
+ return Response.json({ok:true,count:finished.length,needsReview},{headers:{'Cache-Control':'no-store'}});
+}
+
 async function gradingQuestionOrder(exam:any):Promise<string[]>{
  const seen=new Set<string>();
  let current=exam;
@@ -797,40 +942,24 @@ async function readStaffMenuDetail(staff:any,kind:string,key:string){
    if(!exam||exam._kind!=='exam'||exam.deletedAt||!inPeriod(exam)||!examPermission(staff,exam,'grade'))return missing();
    const now=Date.now();
    if(!(Date.parse(exam.end)<=now))return Response.json({error:'Jadwal ujian masih berlangsung.'},{status:409,headers});
-   const questionSource="COALESCE(NULLIF(score_attempt.question_data,'null'),json_extract(score_attempt.data,'$.questions'))";
-   const [bank,{results}]=await Promise.all([
-     exam.bankId?db().prepare("SELECT "+scoreQuestionsSQL("score_bank.data,'$.questions'")+" AS scoring_questions FROM records AS score_bank WHERE id=? AND kind='bank'").bind(exam.bankId).first():null,
-     db().prepare("SELECT id,student_id,json_remove(data,'$.questions','$.grades','$.questionOrder','$.answers','$.flags','$.sessionHash') AS summary,"
-       +scoreQuestionsSQL(questionSource)+" AS scoring_questions,json_extract(data,'$.answers') AS scoring_answers,json_extract(data,'$.grades') AS scoring_grades FROM attempts AS score_attempt WHERE exam_id=?").bind(exam.id).all(),
-   ]);
-   const bankQuestions=bank?{questions:JSON.parse(bank.scoring_questions||'[]')}:undefined;
-   const summaries=results.map((row:any)=>({row,attempt:JSON.parse(row.summary)}));
-   if(summaries.some(({attempt})=>attempt.status==='Mengerjakan'&&gradingCutoff(attempt,now,exam.end)===undefined)){
+   const {running,bankQuestions,rows}=await gradingRows(exam.id,exam.bankId,now,exam.end);
+   if(running){
      return Response.json({error:'Masih ada siswa yang mengerjakan. Buka detail lagi setelah ujian mereka selesai.'},{status:409,headers});
    }
-   const shared=summaries.some(({attempt})=>attempt.sharedQuestions)
-     ?await db().prepare("SELECT "+scoreQuestionsSQL("score_bank.data,'$.questions'")+" AS scoring_questions FROM records AS score_bank WHERE id=? AND kind='snapshot'").bind('snapshot-'+exam.id).first()
-     :null;
-   const sharedQuestions:Question[]=JSON.parse(String(shared?.scoring_questions||'[]'));
-   if(summaries.some(({attempt})=>attempt.sharedQuestions)&&!sharedQuestions.length)fail('Salinan paket soal ujian tidak tersedia.');
-   const attempts=summaries.map(({row,attempt:a})=>{
-     const questions=a.sharedQuestions
-       ?applyQuestionKeyOverrides(sharedQuestions,a.questionKeyOverrides)
-       :JSON.parse(row.scoring_questions||'[]');
-     const answers=JSON.parse(row.scoring_answers||'{}')||{};
+   const attempts=rows.map(({row,attempt:a,questions,answers,grades})=>{
      const cutoff=gradingCutoff(a,now,exam.end);
      if(cutoff!==undefined){
        a.status='Dikumpulkan';a.timedOut=true;a.submittedAt=cutoff;
      }
      let points;
      if(a.status==='Dikumpulkan'&&questions.length){
-       const scoring={...a,questions,answers,grades:cutoff!==undefined?mark(questions,answers):JSON.parse(row.scoring_grades||'{}')||{}};
+       const scoring={...a,questions,answers,grades:cutoff!==undefined?mark(questions,answers):grades};
        alignGradingKeys(scoring,bankQuestions);
        a.graded=scoring.graded;
        a.score=scoring.score;
        points=gradingPoints(scoring.questions,answers,scoring.grades,scoring.graded||scoring.published);
      }
-     const {questionKeyOverrides,...summary}=a;
+     const {questionKeyOverrides,gradingPointOverrides,...summary}=a;
      return {...summary,id:row.id,examId:exam.id,studentId:row.student_id,answeredCount:Object.values(answers).filter(Boolean).length,questionCount:questions.length,points};
    });
    const attemptedIds=new Set<string>(attempts.map(a=>a.studentId));
@@ -853,7 +982,8 @@ async function readStaffMenuDetail(staff:any,kind:string,key:string){
      gradingQuestionOrder(exam),
      exam.bankId?get(exam.bankId):null,
    ]);
-   if(attempt.questions?.length)alignGradingKeys(attempt,bank);
+   attempt.questions=withGradingPoints(attempt.questions,attempt.gradingPointOverrides);
+   if(attempt.questions.length)alignGradingKeys(attempt,bank);
    const order:string[]=snapshotOrder.length?snapshotOrder:(bank?.questions||[]).map((q:Question)=>q.id);
    const positions=new Map(order.map((id,index)=>[id,index]));
    const questions=[...(attempt.questions||[])].sort((a:Question,b:Question)=>
@@ -910,6 +1040,7 @@ async function GET(req:Request){try{
  for(const attempt of operations?[]:rs){
    await settleAttempt(attempt,examsById.get(attempt.examId)?.end);
    alignGradingKeys(attempt,banksById.get(examsById.get(attempt.examId)?.bankId));
+   if(attempt.questions)attempt.questions=withGradingPoints(attempt.questions,attempt.gradingPointOverrides);
  }
  const [sharedRows,snapshotRows]=await Promise.all([all('shared_token'),operations?[]:all('snapshot')]);
  banks.push(...bankRows.filter((bank:any)=>bank.deletedAt&&bank.retainQuestions).map((bank:any)=>({...bank,archived:true})));
@@ -1171,6 +1302,7 @@ if(b.action==='generateShared'||b.action==='viewShared'){
  }
  return Response.json({token,examId:e.id,exam:e.title,className:e.className,expiresAt:Date.parse(e.end),serverNow:Date.now()},{headers:{'Cache-Control':'no-store'}});
 }
+if(b.action==='previewPointRevision'||b.action==='applyPointRevision')return await reviseExamPoints(staff,b);
 if(b.action==='publishMany'){const ids=b.ids;if(!Array.isArray(ids)||!ids.length||ids.length>1000)fail('Pilih hasil yang akan dipublikasikan.');const ready=[];for(const key of [...new Set(ids)]){const row:any=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(key).first();if(!row)fail('Hasil tidak ditemukan.');const a=await readAttempt(row);const e=await get(a.examId);requireExam(staff,e,'grade');if(alignGradingKeys(a,await get(e.bankId))||!a.graded||a.status!=='Dikumpulkan')fail('Semua siswa terpilih harus selesai dinilai.');if(!a.published)ready.push({id:a.id,version:a.version});}if(ready.length){const terms=ready.map(()=>'(id=? AND version=?)').join(' OR ');const params=ready.flatMap(a=>[a.id,a.version]);const result=await db().prepare("UPDATE attempts SET data=json_set(data,'$.published',json('true'),'$.publishedAt',?),version=version+1 WHERE ("+terms+") AND (SELECT COUNT(*) FROM attempts WHERE "+terms+")=?").bind(Date.now(),...params,...params,ready.length).run();if(result.meta.changes!==ready.length)fail('Data nilai berubah. Muat ulang sebelum mempublikasikan.');}await audit(staff,'Publikasi nilai terpilih',String(ready.length));return Response.json({ok:true});}
 if(b.action==='makeup'||b.action==='retake'){
  const row:any=b.id?await db().prepare('SELECT data FROM attempts WHERE id=?').bind(b.id).first():null;
@@ -1273,7 +1405,7 @@ else if(b.action==='reissue'){
 const row:any=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(b.id).first();if(!row)fail('Peserta tidak ditemukan.');const a={...JSON.parse(row.data),version:row.version};const e=await get(a.examId);can(staff,e.unit,'token');if(a.status==='Dikumpulkan')fail('Ujian sudah dikumpulkan.');const st=await get(a.studentId);if(a.status==='Mengerjakan'&&a.sessionHash)await put('token_session',{id:'token-session-'+row.token_hash,attemptId:a.id,sessionHash:a.sessionHash});const token=await issueToken(a,true);await audit(staff,'Ganti token; jawaban dan waktu tetap',a.id);return Response.json({issued:[{name:st.name,nis:st.nis,className:st.className,token,exam:e.title}]});
 }
 else if(b.action==='grade'||b.action==='publish'||b.action==='reopenGrade'){
-const row:any=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(b.id).first();if(!row)fail('Hasil tidak ditemukan');const a=await readAttempt(row);const e=await get(a.examId);requireExam(staff,e,'grade');await settleAttempt(a,e.end);if(a.status!=='Dikumpulkan')fail('Ujian belum dikumpulkan.');if(b.action==='reopenGrade'){if(!a.published)fail('Nilai belum terbit.');a.published=false;a.graded=false;delete a.publishedAt;await saveAttempt(a);await audit(staff,'Buka koreksi ulang',a.id);return Response.json({ok:true});}if(a.published)fail('Nilai sudah dipublikasikan dan dikunci.');alignGradingKeys(a,await get(e.bankId));if(b.action==='grade'){const automatic=mark(a.questions,a.answers);for(const q of a.questions){if(!editableGrade(q))continue;const g=b.grades[q.id];if(g==null||g===''||!Number.isFinite(Number(g))||Number(g)<0||Number(g)>q.points)fail('Isi nilai seluruh soal dalam batas poin.');}a.grades=Object.fromEntries(a.questions.map((q:Question)=>[q.id,editableGrade(q)?Number(b.grades[q.id]):automatic[q.id]]));a.feedback=String(b.feedback||'');a.correctedBy=staff.email;a.correctedAt=Date.now();a.score=Math.round(Object.values(a.grades).reduce((s:number,n:any)=>s+Number(n),0)/(a.questions.reduce((s:number,q:any)=>s+q.points,0))*10000)/100;a.graded=true;}else{if(!a.graded)fail('Selesaikan koreksi dahulu.');a.published=true;a.publishedAt=Date.now()}await saveAttempt(a);await audit(staff,b.action==='grade'?'Koreksi nilai':'Publikasi nilai',a.id);
+const row:any=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(b.id).first();if(!row)fail('Hasil tidak ditemukan');const a=await readAttempt(row);const e=await get(a.examId);requireExam(staff,e,'grade');if(b.action==='grade'&&b.version!==undefined&&b.version!==a.version)fail('Data nilai berubah. Buka kembali koreksi siswa sebelum menyimpan.');await settleAttempt(a,e.end);if(a.status!=='Dikumpulkan')fail('Ujian belum dikumpulkan.');if(b.action==='reopenGrade'){if(!a.published)fail('Nilai belum terbit.');a.published=false;a.graded=false;delete a.publishedAt;await saveAttempt(a);await audit(staff,'Buka koreksi ulang',a.id);return Response.json({ok:true});}if(a.published)fail('Nilai sudah dipublikasikan dan dikunci.');alignGradingKeys(a,await get(e.bankId));if(b.action==='grade'){const questions=withGradingPoints(a.questions,a.gradingPointOverrides);const automatic=mark(questions,a.answers);for(const q of questions){if(!editableGrade(q))continue;const g=b.grades[q.id];if(g==null||g===''||!Number.isFinite(Number(g))||Number(g)<0||Number(g)>q.points)fail('Isi nilai seluruh soal dalam batas poin.');}a.grades=Object.fromEntries(questions.map(q=>[q.id,editableGrade(q)?Number(b.grades[q.id]):automatic[q.id]]));delete a.pointReview;a.feedback=String(b.feedback||'');a.correctedBy=staff.email;a.correctedAt=Date.now();a.score=Math.round(Object.values(a.grades).reduce((s:number,n:any)=>s+Number(n),0)/(questions.reduce((s,q)=>s+q.points,0))*10000)/100;a.graded=true;}else{if(!a.graded)fail('Selesaikan koreksi dahulu.');a.published=true;a.publishedAt=Date.now()}await saveAttempt(a);await audit(staff,b.action==='grade'?'Koreksi nilai':'Publikasi nilai',a.id);
 }
 else if(b.action==='saveStaff'){const input=b.data;if(staff.role!=='Super Admin'&&!(staff.role==='Admin Unit'&&input.role==='Guru'&&input.unit===staff.unit))fail('Akses pengelola tidak diizinkan.');const s={year:period.year,niy:String(input.niy||''),name:String(input.name||''),email:String(input.email||'').trim(),role:input.role,unit:input.unit,subject:String(input.subject||''),subjectId:'',gender:String(input.gender||''),permission:input.role==='Guru'?'Full akses':input.permission,assignments:Array.isArray(input.assignments)?input.assignments:[]};if(!s.name.trim())fail('Isi nama pengelola.');if(!s.email&&s.role==='Guru')s.email=(s.niy||id())+'@teacher.local';if(!s.email?.includes('@')||!['Super Admin','Admin Unit','Guru'].includes(s.role))fail('Email atau peran tidak valid.');if(!['Full akses','Upload dan koreksi','Koreksi saja'].includes(s.permission))fail('Hak akses tidak valid.');for(const task of s.assignments){if(s.role==='Guru'&&task.unit!==s.unit)fail('Unit penugasan harus sama dengan unit utama guru.');task.subject=(await subjectFor(task.unit,task.subject)).name;if(!Array.isArray(task.classes))fail('Penugasan kelas tidak valid.');if(task.classes.includes('__NONE__'))fail('Pilih minimal satu kelas atau centang Semua kelas.');if(staff.role==='Admin Unit'&&task.unit!==staff.unit)fail('Penugasan di luar unit.');const classes=await all('class');if(task.classes.some((n:string)=>!classes.some((c:any)=>c.unit===task.unit&&c.year===period.year&&c.name===n)))fail('Pilih kelas dari master.');}if(s.role==='Guru'){s.subject=s.assignments[0]?.subject||s.subject;if(s.subject){const sub=await subjectFor(s.unit,s.subject);s.subjectId=sub.id;s.subject=sub.name;}}const people=await all('staff');const existing=input.id?people.find((x:any)=>x.id===input.id):people.find((x:any)=>(s.niy&&x.niy===s.niy&&x.unit===s.unit)||x.email.toLowerCase()===s.email.toLowerCase()||(!s.niy&&!input.email&&x.unit===s.unit&&x.name===s.name));if(existing&&!input.email)s.email=existing.email;if(existing&&!s.niy)s.niy=existing.niy||'';if(input.id&&!existing)fail('Guru tidak ditemukan.');if(s.niy&&people.some((p:any)=>p.id!==existing?.id&&String(p.niy||'').toLowerCase()===s.niy.toLowerCase()))fail('NIY sudah digunakan.');if(people.some((x:any)=>x.id!==existing?.id&&x.email.toLowerCase()===s.email.toLowerCase()))fail('Email sudah digunakan.');if(existing&&staff.role==='Admin Unit'&&(existing.role!=='Guru'||existing.unit!==staff.unit))fail('Akun di luar unit.');if(existing?.email.toLowerCase()===user.email.toLowerCase())fail('Akun sendiri tidak dapat diubah di sini.');const staffKey=await put('staff',{...existing,...s,contractNo:existing?.contractNo||String(people.filter((p:any)=>p.role==='Guru'&&p.unit===s.unit).length+1).padStart(3,'0'),disabled:existing?.disabled||false,demo:demo||existing?.demo||false,...(existing?{id:existing.id,version:existing.version}:{})});if(s.role==='Guru'){if(demo){const person=await get(staffKey);await env.DB!.prepare('INSERT INTO records(id,kind,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,version=records.version+1').bind(staffKey,'staff',JSON.stringify({...person,demo:true})).run();}await generatedAccount(await get(staffKey),false,demo);}await audit(staff,'Atur akses pengelola',s.email);}
 else fail('Tindakan tidak dikenal');return Response.json({ok:true});

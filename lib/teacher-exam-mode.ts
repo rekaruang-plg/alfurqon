@@ -1,5 +1,5 @@
 export const teacherExamMenus = ['Buat soal', 'Bank soal', 'Koreksi & nilai'];
-export const teacherExamActions = ['saveBank', 'deleteBank', 'archiveQuestion', 'grade', 'publish', 'publishMany', 'reopenGrade'];
+export const teacherExamActions = ['saveBank', 'deleteBank', 'archiveQuestion', 'grade', 'publish', 'publishMany', 'reopenGrade', 'previewPointRevision', 'applyPointRevision'];
 export const teacherExamModeMessage = 'Menu ini dibuka kembali setelah Mode Ujian berakhir. Jadwal, Token Ujian, dan Monitoring tetap tersedia.';
 
 export type TeacherExamMode = {
