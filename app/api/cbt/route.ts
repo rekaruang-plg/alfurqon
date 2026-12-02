@@ -52,10 +52,14 @@ function teacherNavigation(staff:any,exams:any[]){
 }
 
 // Follow the attempt cutoff without writing during staff list reads.
-function gradingCutoff(a:any,now:number){
+function gradingCutoff(a:any,now:number,examEnd?:string){
  if(a.status!=='Mengerjakan'||a.deadline==null)return;
  const pauseEnded=a.pauseUntil&&now>=Number(a.pauseUntil);
- if(a.pausedAt&&!pauseEnded&&!jsonFlag(a.securityLocked))return;
+ if(a.pausedAt&&!pauseEnded&&!jsonFlag(a.securityLocked)){
+   if(a.pauseUntil||!examEnd)return;
+   const cutoff=Math.max(Number(a.deadline),Date.parse(examEnd));
+   return now>=cutoff?cutoff:undefined;
+ }
  const cutoff=Number(a.deadline)+(pauseEnded?Number(a.pauseUntil)-Number(a.pausedAt):0);
  return now>=cutoff?cutoff:undefined;
 }
@@ -435,12 +439,11 @@ function homeroomCanWrite(staff:any,x:any){return x.unit==='SD'&&!!(x.grade||x.c
 function publicAttempt(a:any,exam:any,student:any){return {id:a.id,student:{name:student.name,nis:student.nis,unit:student.unit,className:student.className},exam:{title:exam.title,subject:exam.subject,duration:exam.duration,start:exam.start,end:exam.end,strictExit:!!a.strictExit,browserGuard:!!a.browserGuard,instructions:exam.instructions||'Periksa jawaban sebelum mengumpulkan. Hubungi pengawas bila mengalami kendala.'},status:a.status,resetCount:a.resetCount||0,pauseUntil:a.pauseUntil,securityLocked:!!a.securityLocked,securityReason:a.securityReason,pausedAt:a.pausedAt,remainingMs:a.remainingMs,startedAt:a.startedAt,submitAfter:a.submitAfter,deadline:a.deadline,lastSavedAt:a.lastSavedAt,answers:a.answers||{},flags:a.flags||[],questions:(a.questions||[]).map(({key,keywords,...q}:Question)=>q),published:!!a.published,score:a.published?a.score:null,serverNow:Date.now()}}
 function relatedClass(staff:any,c:any){return staff.role!=='Guru'||c.homeroomId===staff.id||(staff.assignments||[]).some((t:any)=>t.unit===c.unit&&(!t.classes?.length||t.classes.includes(c.name)));}
 // Apply the same cutoff to student, monitoring, and direct proctor requests.
-async function settleAttempt(a:any){
+async function settleAttempt(a:any,examEnd?:string){
  if(a.status!=='Mengerjakan')return;
  if(a.pauseUntil&&Date.now()>=a.pauseUntil){const duration=a.pauseUntil-a.pausedAt;a.deadline+=duration;a.submitAfter=(a.submitAfter||0)+duration;a.lastSeenAt=a.pauseUntil;delete a.pausedAt;delete a.pauseUntil;delete a.remainingMs;delete a.remainingSubmitMs;await saveAttempt(a);}
- if(a.pausedAt&&!a.securityLocked)return;
- const now=Date.now(), cutoff=Number(a.deadline);
- if(!(now>=cutoff))return;
+ const cutoff=gradingCutoff(a,Date.now(),examEnd);
+ if(cutoff===undefined)return;
  a.status='Dikumpulkan';a.timedOut=true;a.submittedAt=cutoff;
  a.exitReason='Waktu ujian berakhir';
  delete a.securityLocked;delete a.securityReason;delete a.pausedAt;delete a.remainingMs;delete a.remainingSubmitMs;
@@ -499,12 +502,13 @@ async function studentOverview(studentId:string,studentMenu?:string|null,history
  for(const summary of mine){
    if(summary.status!=='Mengerjakan')continue;
    const resumeDue=summary.pauseUntil&&now>=summary.pauseUntil;
-   const expired=(!summary.pausedAt||summary.securityLocked)&&now>=summary.deadline;
-   if(!resumeDue&&!expired)continue;
+   const pausedForTransfer=summary.pausedAt&&!summary.pauseUntil&&!jsonFlag(summary.securityLocked);
+   const examEnd=pausedForTransfer&&now>=summary.deadline?(await get(summary.examId))?.end:undefined;
+   if(!resumeDue&&gradingCutoff(summary,now,examEnd)===undefined)continue;
    const row:any=await db().prepare('SELECT data,version,question_data FROM attempts WHERE id=? AND student_id=?').bind(summary.id,student.id).first();
    if(!row)continue;
    const attempt=await readAttempt(row);
-   await settleAttempt(attempt);
+   await settleAttempt(attempt,examEnd);
    for(const field of ['status','published','score','submittedAt','publishedAt','graded','resetCount','pauseUntil','securityLocked','pausedAt','deadline']){
      summary[field]=attempt[field];
    }
@@ -602,16 +606,13 @@ async function monitoringProgress(staff:any,examId:string,withParticipants:boole
  const attempts=results.map((row:any)=>{
    const attempt=JSON.parse(row.summary);
    let {status,pausedAt,timedOut,submittedAt,securityLocked,exitReason}=attempt;
-   let deadline=Number(attempt.deadline);
    // Mirror the displayed expiry without grading or writing from a polling request.
-   if(status==='Mengerjakan'&&attempt.pauseUntil&&now>=attempt.pauseUntil){
-     deadline+=attempt.pauseUntil-pausedAt;
-     pausedAt=undefined;
-   }
-   if(status==='Mengerjakan'&&(!pausedAt||securityLocked)&&now>=deadline){
+   const cutoff=gradingCutoff(attempt,now,exam.end);
+   if(status==='Mengerjakan'&&attempt.pauseUntil&&now>=attempt.pauseUntil)pausedAt=undefined;
+   if(cutoff!==undefined){
      status='Dikumpulkan';
      timedOut=true;
-     submittedAt=deadline;
+     submittedAt=cutoff;
      pausedAt=undefined;
      securityLocked=false;
      exitReason='Waktu ujian berakhir';
@@ -804,7 +805,7 @@ async function readStaffMenuDetail(staff:any,kind:string,key:string){
    ]);
    const bankQuestions=bank?{questions:JSON.parse(bank.scoring_questions||'[]')}:undefined;
    const summaries=results.map((row:any)=>({row,attempt:JSON.parse(row.summary)}));
-   if(summaries.some(({attempt})=>attempt.status==='Mengerjakan'&&gradingCutoff(attempt,now)===undefined)){
+   if(summaries.some(({attempt})=>attempt.status==='Mengerjakan'&&gradingCutoff(attempt,now,exam.end)===undefined)){
      return Response.json({error:'Masih ada siswa yang mengerjakan. Buka detail lagi setelah ujian mereka selesai.'},{status:409,headers});
    }
    const shared=summaries.some(({attempt})=>attempt.sharedQuestions)
@@ -817,7 +818,7 @@ async function readStaffMenuDetail(staff:any,kind:string,key:string){
        ?applyQuestionKeyOverrides(sharedQuestions,a.questionKeyOverrides)
        :JSON.parse(row.scoring_questions||'[]');
      const answers=JSON.parse(row.scoring_answers||'{}')||{};
-     const cutoff=gradingCutoff(a,now);
+     const cutoff=gradingCutoff(a,now,exam.end);
      if(cutoff!==undefined){
        a.status='Dikumpulkan';a.timedOut=true;a.submittedAt=cutoff;
      }
@@ -846,7 +847,7 @@ async function readStaffMenuDetail(staff:any,kind:string,key:string){
    const full:any=await db().prepare('SELECT data,version,question_data FROM attempts WHERE id=? AND exam_id=?').bind(key,exam.id).first();
    if(!full)return missing();
    const attempt=await readAttempt(full);
-   await settleAttempt(attempt);
+   await settleAttempt(attempt,exam.end);
    if(attempt.status!=='Dikumpulkan')return missing();
    const [snapshotOrder,bank]=await Promise.all([
      gradingQuestionOrder(exam),
@@ -907,7 +908,7 @@ async function GET(req:Request){try{
 
  }
  for(const attempt of operations?[]:rs){
-   await settleAttempt(attempt);
+   await settleAttempt(attempt,examsById.get(attempt.examId)?.end);
    alignGradingKeys(attempt,banksById.get(examsById.get(attempt.examId)?.bankId));
  }
  const [sharedRows,snapshotRows]=await Promise.all([all('shared_token'),operations?[]:all('snapshot')]);
@@ -962,7 +963,7 @@ if(['preview','enter','answer','saveAnswers','submit','exitExam','securityLock',
  const compact=await saveCompactStudentUpdate(b);
  if(compact)return compact;
  const a=await attemptByToken(b.token);const exam=await get(a.examId),student=await studentFor(a.studentId,exam||{});if(identity?.staff?.role==='Siswa'&&(identity.staff.studentId!==a.studentId||!!identity.staff.demo!==demo))fail('Token bukan milik akun siswa ini.');if(!exam||exam.deletedAt||!student||student.deletedAt)fail('Jadwal atau siswa tidak ditemukan.');if(a.requiresLogin&&(!identity?.staff||identity.staff.role!=='Siswa'||identity.staff.studentId!==a.studentId))fail('Masuk dengan akun siswa terlebih dahulu.');
- await settleAttempt(a);
+ await settleAttempt(a,exam.end);
  if(b.action==='preview'){if(a.status==='Belum mulai'&&(exam.status!=='Aktif'||Date.now()<Date.parse(exam.start)||Date.now()>=Date.parse(exam.end)))fail('Ujian belum dibuka atau jadwal sudah berakhir.');return Response.json({id:a.id,student:{name:student.name,nis:student.nis,unit:student.unit,className:student.className},exam:{title:exam.title,subject:exam.subject,duration:exam.duration,start:exam.start,end:exam.end,browserGuard:!exam.simulation,instructions:exam.instructions||'Kerjakan secara mandiri. Hubungi pengawas bila ada kendala.'},status:a.status},{headers:{'Cache-Control':'no-store'}});}
  if(b.action==='enter'&&b.identityConfirmed!==true)fail('Konfirmasi identitas diperlukan.');
  if(typeof b.session!=='string'||!/^[a-f0-9-]{36,80}$/.test(b.session))fail('Sesi perangkat tidak valid. Muat ulang halaman.');
@@ -1049,7 +1050,7 @@ if(staff.role==='Siswa'){
  if(b.action!=='studentLaunch')fail('Akses siswa hanya untuk ujian sendiri.');const e=await get(b.examId);if(!e||e._kind!=='exam'||e.deletedAt)fail('Ujian tidak ditemukan.');if(!await isExamParticipant(staff.studentId,e))fail('Anda bukan peserta ujian ini.');
  const resumeRow:any=await db().prepare('SELECT * FROM attempts WHERE student_id=? AND exam_id=?').bind(staff.studentId,e.id).first();const resumed=resumeRow?await readAttempt(resumeRow):null;const canResume=resumed?.status==='Mengerjakan'&&(resumed.pausedAt||resumed.deadline>Date.now());const shared=await get('shared-'+e.id);if(shared){if(await hash(String(b.code||'').trim().toUpperCase())!==await hash(await readSharedToken(e.id,shared)))fail('Token ujian tidak sesuai. Periksa kode yang diberikan pengawas.');if(!canResume&&(e.status!=='Aktif'||Date.now()<Date.parse(e.start)||Date.now()>=Date.parse(e.end)))fail('Jadwal ujian belum dimulai atau sudah berakhir.');}
  else if(e.tokenMode==='shared')fail('Pengawas belum menyiapkan token ujian.');
- if(resumed){await settleAttempt(resumed);if(resumed.status==='Dikumpulkan'&&!resumed.published)fail('Ujian sudah selesai dan jawaban telah dikumpulkan.');}
+ if(resumed){await settleAttempt(resumed,e.end);if(resumed.status==='Dikumpulkan'&&!resumed.published)fail('Ujian sudah selesai dan jawaban telah dikumpulkan.');}
  let attempt=resumed;
  if(!attempt&&shared){
    // Enrollment can change after the proctor prepares the code.
@@ -1205,7 +1206,7 @@ if(b.action==='makeup'||b.action==='retake'){
  const actual:any=await db().prepare('SELECT * FROM attempts WHERE student_id=? AND exam_id=?').bind(studentId,e.id).first();
  const prior=actual?await readAttempt(actual):null;
  if(retake){
-   if(prior)await settleAttempt(prior);
+   if(prior)await settleAttempt(prior,e.end);
    if(prior?.status!=='Dikumpulkan')fail('Ujian ulang memerlukan hasil yang telah dikumpulkan.');
  }else if(prior&&prior.status!=='Belum mulai')fail('Susulan khusus peserta yang belum mengikuti ujian.');
  const snapshot=await freezeExam(e);
@@ -1226,7 +1227,7 @@ if(b.action==='saveClass'||b.action==='importClasses'){
 if(b.action==='saveTopic'||b.action==='deleteTopic'){const x=b.data||{};const old=x.id?await get(x.id):null;if(x.id&&(!old||old._kind!=='topic'))fail('Topik tidak ditemukan.');can(staff,old?.unit||x.unit,'exam');if(b.action==='deleteTopic'){if((await all('exam')).some((e:any)=>e.unit===old.unit&&e.topic===old.name&&inPeriod(e))||(await all('bank')).some((e:any)=>e.unit===old.unit&&e.topic===old.name&&inPeriod(e)))fail('Topik telah digunakan; tidak dapat dihapus.');await db().prepare('DELETE FROM records WHERE id=?').bind(old.id).run();return Response.json({ok:true});}if(!String(x.name||'').trim())fail('Isi nama topik.');if((await all('topic')).some((t:any)=>t.id!==x.id&&t.unit===x.unit&&inPeriod(t)&&t.name.toLowerCase()===x.name.trim().toLowerCase()))fail('Topik sudah ada.');await put('topic',{...old,...period,name:x.name.trim(),unit:x.unit});if(old&&old.name!==x.name.trim()){for(const kind of ['exam','bank'])for(const row of (await all(kind)).filter((r:any)=>inPeriod(r)&&r.unit===old.unit&&r.topic===old.name))await put(kind,{...row,topic:x.name.trim()});}return Response.json({ok:true});}
 if(b.action==='accountCards'){if(!['Super Admin','Admin Unit'].includes(staff.role))fail('Hanya admin dapat mencetak akun.');const kind=b.kind==='teacher'?'staff':'student';const people=(await all(kind)).filter(belongsYear).filter((p:any)=>(kind!=='staff'||p.role==='Guru')&&(staff.role==='Super Admin'||p.unit===staff.unit)&&(!b.unit||p.unit===b.unit)&&(!b.className||p.className===b.className)&&(!b.id||p.id===b.id));const cards=[];for(const person of people){const login=await generatedAccount(person,kind==='student',demo,!!b.reset&&!!b.id);cards.push({assignments:person.assignments||[],kind:kind==='staff'?'teacher':'student',name:person.name,nis:person.nis||'',niy:person.niy||'',contractCode:person.niy?'':person.unit+'.'+(person.contractNo||'001')+'K',teaching:(person.assignments||[]).map((a:any)=>a.subject+' — '+(a.classes?.length?a.classes.join(', '):'Semua kelas')).join('; ')||person.subject||'',unit:person.unit,className:person.className||'',...login});}await audit(staff,'Cetak / unduh akun',kind);return Response.json({cards},{headers:{'Cache-Control':'no-store'}});}
 if(b.action==='importStudents'){if(!Array.isArray(b.rows)||!b.rows.length||b.rows.length>1000)fail('Impor 1–1.000 siswa sekaligus.');const errors:string[]=[];const existing=await all('student');const seen=new Set();const rows=b.rows.map((r:any,i:number)=>{const x={name:String(r.Nama||'').trim().toUpperCase(),nis:String(r.NIS||'').trim(),unit:String(r.Unit||staff.unit||'').trim(),className:String(r.Kelas||'').trim(),year:String(r.Tahun||period.year).trim(),gender:String(r.JK||'').toUpperCase()};try{can(staff,x.unit,'student')}catch{errors.push('Baris '+(i+2)+': unit tidak diizinkan.');}if(x.gender&&!['L','P'].includes(x.gender))errors.push('Baris '+(i+2)+': JK harus L atau P.');if(!x.name||!x.nis||!x.className||(!x.gender&&!existing.some((s:any)=>s.unit===x.unit&&s.nis===x.nis&&s.gender)))errors.push('Baris '+(i+2)+': data wajib kosong.');const key=x.unit+':'+x.nis;if(seen.has(key))errors.push('Baris '+(i+2)+': NIS sudah ada / ganda.');seen.add(key);return x;});const newClasses:any[]=[];for(const [i,x] of rows.entries()){const classroom=(await all('class')).find((c:any)=>c.unit===x.unit&&c.year===x.year&&c.name.toLowerCase()===x.className.toLowerCase());if(classroom)x.className=classroom.name;else{const rawGrade=x.className.match(/^\s*(\d+)/)?.[1];const grade=String(x.unit==='SMP'&&Number(rawGrade)>=7?Number(rawGrade)-6:x.unit==='SMA'&&Number(rawGrade)>=10?Number(rawGrade)-9:rawGrade||'');if(!(x.unit==='SD'?['5','6']:['1','2','3']).includes(grade))errors.push('Baris '+(i+2)+': tingkat kelas tidak dapat dibaca. Awali nama kelas dengan tingkat atau buat kelas dahulu.');else{x.className=x.className.toUpperCase();if(!newClasses.some(c=>c.unit===x.unit&&c.name===x.className))newClasses.push({name:x.className,unit:x.unit,year:x.year,grade,homeroomId:''});}}}if(errors.length)return Response.json({errors,valid:false});const duplicates=rows.filter((x:any)=>existing.some((s:any)=>s.unit===x.unit&&s.nis===x.nis)).map((x:any)=>x.name);if(!b.commit)return Response.json({valid:true,count:rows.length,duplicates,newClasses:newClasses.map(c=>c.name)});for(const c of newClasses)await put('class',c);for(const x of rows){const prev=existing.find((s:any)=>s.unit===x.unit&&s.nis===x.nis);if(!prev&&await get('student-'+x.unit+'-'+x.nis))fail('NIS ini pernah dihapus. Hubungi pengelola untuk pemulihan identitas sebelum mengimpor ulang.');await put('student',{...prev,...x,gender:x.gender||prev?.gender||'',...(prev?{id:prev.id,version:prev.version}:{id:'student-'+x.unit+'-'+x.nis,accountId:null})});}await audit(staff,'Impor siswa',String(rows.length));return Response.json({ok:true,count:rows.length});}
-if(['releaseSession','extraTime','pauseTime','proctorNote'].includes(b.action)){const row:any=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(b.id).first();if(!row)fail('Peserta tidak ditemukan.');const a=await readAttempt(row),e=await get(a.examId);requireExam(staff,e,'token');if(Date.now()<Date.parse(e.start)||Date.now()>=Date.parse(e.end))fail('Di luar jadwal pengawasan.');await settleAttempt(a);if(String(b.reason||'').trim().length<5)fail('Isi alasan tindakan pengawas.');if(a.status==='Dikumpulkan')fail('Ujian sudah selesai; buat jadwal susulan.');if(b.action==='releaseSession'){
+if(['releaseSession','extraTime','pauseTime','proctorNote'].includes(b.action)){const row:any=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(b.id).first();if(!row)fail('Peserta tidak ditemukan.');const a=await readAttempt(row),e=await get(a.examId);requireExam(staff,e,'token');if(Date.now()<Date.parse(e.start)||Date.now()>=Date.parse(e.end))fail('Di luar jadwal pengawasan.');await settleAttempt(a,e.end);if(String(b.reason||'').trim().length<5)fail('Isi alasan tindakan pengawas.');if(a.status==='Dikumpulkan')fail('Ujian sudah selesai; buat jadwal susulan.');if(b.action==='releaseSession'){
  if(a.securityLocked){
   if(a.status!=='Mengerjakan'||(a.resetCount||0)>=MAX_EXAM_UNLOCKS)fail('Kesempatan melanjutkan ujian sudah habis.');
   a.sessionTransferApproved=true;
@@ -1272,7 +1273,7 @@ else if(b.action==='reissue'){
 const row:any=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(b.id).first();if(!row)fail('Peserta tidak ditemukan.');const a={...JSON.parse(row.data),version:row.version};const e=await get(a.examId);can(staff,e.unit,'token');if(a.status==='Dikumpulkan')fail('Ujian sudah dikumpulkan.');const st=await get(a.studentId);if(a.status==='Mengerjakan'&&a.sessionHash)await put('token_session',{id:'token-session-'+row.token_hash,attemptId:a.id,sessionHash:a.sessionHash});const token=await issueToken(a,true);await audit(staff,'Ganti token; jawaban dan waktu tetap',a.id);return Response.json({issued:[{name:st.name,nis:st.nis,className:st.className,token,exam:e.title}]});
 }
 else if(b.action==='grade'||b.action==='publish'||b.action==='reopenGrade'){
-const row:any=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(b.id).first();if(!row)fail('Hasil tidak ditemukan');const a=await readAttempt(row);const e=await get(a.examId);requireExam(staff,e,'grade');;if(a.status!=='Dikumpulkan')fail('Ujian belum dikumpulkan.');if(b.action==='reopenGrade'){if(!a.published)fail('Nilai belum terbit.');a.published=false;a.graded=false;delete a.publishedAt;await saveAttempt(a);await audit(staff,'Buka koreksi ulang',a.id);return Response.json({ok:true});}if(a.published)fail('Nilai sudah dipublikasikan dan dikunci.');alignGradingKeys(a,await get(e.bankId));if(b.action==='grade'){const automatic=mark(a.questions,a.answers);for(const q of a.questions){if(!editableGrade(q))continue;const g=b.grades[q.id];if(g==null||g===''||!Number.isFinite(Number(g))||Number(g)<0||Number(g)>q.points)fail('Isi nilai seluruh soal dalam batas poin.');}a.grades=Object.fromEntries(a.questions.map((q:Question)=>[q.id,editableGrade(q)?Number(b.grades[q.id]):automatic[q.id]]));a.feedback=String(b.feedback||'');a.correctedBy=staff.email;a.correctedAt=Date.now();a.score=Math.round(Object.values(a.grades).reduce((s:number,n:any)=>s+Number(n),0)/(a.questions.reduce((s:number,q:any)=>s+q.points,0))*10000)/100;a.graded=true;}else{if(!a.graded)fail('Selesaikan koreksi dahulu.');a.published=true;a.publishedAt=Date.now()}await saveAttempt(a);await audit(staff,b.action==='grade'?'Koreksi nilai':'Publikasi nilai',a.id);
+const row:any=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(b.id).first();if(!row)fail('Hasil tidak ditemukan');const a=await readAttempt(row);const e=await get(a.examId);requireExam(staff,e,'grade');await settleAttempt(a,e.end);if(a.status!=='Dikumpulkan')fail('Ujian belum dikumpulkan.');if(b.action==='reopenGrade'){if(!a.published)fail('Nilai belum terbit.');a.published=false;a.graded=false;delete a.publishedAt;await saveAttempt(a);await audit(staff,'Buka koreksi ulang',a.id);return Response.json({ok:true});}if(a.published)fail('Nilai sudah dipublikasikan dan dikunci.');alignGradingKeys(a,await get(e.bankId));if(b.action==='grade'){const automatic=mark(a.questions,a.answers);for(const q of a.questions){if(!editableGrade(q))continue;const g=b.grades[q.id];if(g==null||g===''||!Number.isFinite(Number(g))||Number(g)<0||Number(g)>q.points)fail('Isi nilai seluruh soal dalam batas poin.');}a.grades=Object.fromEntries(a.questions.map((q:Question)=>[q.id,editableGrade(q)?Number(b.grades[q.id]):automatic[q.id]]));a.feedback=String(b.feedback||'');a.correctedBy=staff.email;a.correctedAt=Date.now();a.score=Math.round(Object.values(a.grades).reduce((s:number,n:any)=>s+Number(n),0)/(a.questions.reduce((s:number,q:any)=>s+q.points,0))*10000)/100;a.graded=true;}else{if(!a.graded)fail('Selesaikan koreksi dahulu.');a.published=true;a.publishedAt=Date.now()}await saveAttempt(a);await audit(staff,b.action==='grade'?'Koreksi nilai':'Publikasi nilai',a.id);
 }
 else if(b.action==='saveStaff'){const input=b.data;if(staff.role!=='Super Admin'&&!(staff.role==='Admin Unit'&&input.role==='Guru'&&input.unit===staff.unit))fail('Akses pengelola tidak diizinkan.');const s={year:period.year,niy:String(input.niy||''),name:String(input.name||''),email:String(input.email||'').trim(),role:input.role,unit:input.unit,subject:String(input.subject||''),subjectId:'',gender:String(input.gender||''),permission:input.role==='Guru'?'Full akses':input.permission,assignments:Array.isArray(input.assignments)?input.assignments:[]};if(!s.name.trim())fail('Isi nama pengelola.');if(!s.email&&s.role==='Guru')s.email=(s.niy||id())+'@teacher.local';if(!s.email?.includes('@')||!['Super Admin','Admin Unit','Guru'].includes(s.role))fail('Email atau peran tidak valid.');if(!['Full akses','Upload dan koreksi','Koreksi saja'].includes(s.permission))fail('Hak akses tidak valid.');for(const task of s.assignments){if(s.role==='Guru'&&task.unit!==s.unit)fail('Unit penugasan harus sama dengan unit utama guru.');task.subject=(await subjectFor(task.unit,task.subject)).name;if(!Array.isArray(task.classes))fail('Penugasan kelas tidak valid.');if(task.classes.includes('__NONE__'))fail('Pilih minimal satu kelas atau centang Semua kelas.');if(staff.role==='Admin Unit'&&task.unit!==staff.unit)fail('Penugasan di luar unit.');const classes=await all('class');if(task.classes.some((n:string)=>!classes.some((c:any)=>c.unit===task.unit&&c.year===period.year&&c.name===n)))fail('Pilih kelas dari master.');}if(s.role==='Guru'){s.subject=s.assignments[0]?.subject||s.subject;if(s.subject){const sub=await subjectFor(s.unit,s.subject);s.subjectId=sub.id;s.subject=sub.name;}}const people=await all('staff');const existing=input.id?people.find((x:any)=>x.id===input.id):people.find((x:any)=>(s.niy&&x.niy===s.niy&&x.unit===s.unit)||x.email.toLowerCase()===s.email.toLowerCase()||(!s.niy&&!input.email&&x.unit===s.unit&&x.name===s.name));if(existing&&!input.email)s.email=existing.email;if(existing&&!s.niy)s.niy=existing.niy||'';if(input.id&&!existing)fail('Guru tidak ditemukan.');if(s.niy&&people.some((p:any)=>p.id!==existing?.id&&String(p.niy||'').toLowerCase()===s.niy.toLowerCase()))fail('NIY sudah digunakan.');if(people.some((x:any)=>x.id!==existing?.id&&x.email.toLowerCase()===s.email.toLowerCase()))fail('Email sudah digunakan.');if(existing&&staff.role==='Admin Unit'&&(existing.role!=='Guru'||existing.unit!==staff.unit))fail('Akun di luar unit.');if(existing?.email.toLowerCase()===user.email.toLowerCase())fail('Akun sendiri tidak dapat diubah di sini.');const staffKey=await put('staff',{...existing,...s,contractNo:existing?.contractNo||String(people.filter((p:any)=>p.role==='Guru'&&p.unit===s.unit).length+1).padStart(3,'0'),disabled:existing?.disabled||false,demo:demo||existing?.demo||false,...(existing?{id:existing.id,version:existing.version}:{})});if(s.role==='Guru'){if(demo){const person=await get(staffKey);await env.DB!.prepare('INSERT INTO records(id,kind,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,version=records.version+1').bind(staffKey,'staff',JSON.stringify({...person,demo:true})).run();}await generatedAccount(await get(staffKey),false,demo);}await audit(staff,'Atur akses pengelola',s.email);}
 else fail('Tindakan tidak dikenal');return Response.json({ok:true});
