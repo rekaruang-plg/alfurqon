@@ -1000,6 +1000,92 @@ console.log('PASS: Rev6 super admin sees three units, each unit admin only its u
  assert.equal(settledPause.status,'Dikumpulkan');
  assert.deepEqual(settledPause.answers,weightedAttempt.answers);
 
+ // Revise one finished schedule across legacy, split and shared question storage.
+ const revisionExam='scoped-point-revision', revisionBank='scoped-point-bank';
+ await writeRecord(revisionExam,'exam',{...schedule,id:revisionExam,bankId:revisionBank,end:new Date(now-1000).toISOString()});
+ await writeRecord(revisionBank,'bank',{questions:weighted});
+ await writeRecord('snapshot-'+revisionExam,'snapshot',{questions:weighted});
+ const insertRevisionAttempt=sql.prepare('INSERT INTO attempts(id,student_id,exam_id,token_hash,data,question_data) VALUES(?,?,?,?,?,?)');
+ const ids=['points-legacy','points-split','points-shared'];
+ for(const [i,id] of ids.entries()){
+   const student=['r6-pupil-sd','scoped-unrelated-student','points-fixture-student'][i];
+   const data={id,examId:revisionExam,studentId:student,status:i===2?'Mengerjakan':'Dikumpulkan',
+     deadline:now-2000,pointsFixture:true,answers:weightedAttempt.answers,
+     grades:{[question.id]:1,complex:2,essay:i===0?6.25:4},score:i===0?92.5:70,
+     graded:i!==2,published:i===0,correctedAt:i===2?undefined:now-2000,
+     ...(i===0?{questions:weighted}:i===2?{sharedQuestions:true,questionOrder:JSON.stringify(weighted.map(q=>q.id).reverse())}:{})};
+   insertRevisionAttempt.run(id,student,revisionExam,id+'-hash',JSON.stringify(data),i===1?JSON.stringify(weighted):null);
+ }
+ const tokenForPublishedResult='POINTS-RESULT';
+ const publishedTokenHash=Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(tokenForPublishedResult))).toString('hex');
+ sql.prepare('UPDATE attempts SET token_hash=? WHERE id=?').run(publishedTokenHash,ids[1]);
+ const originalStorage=ids.map(getAttemptStorage);
+ const unrelatedStorage=getAttemptStorage(attemptId);
+ const revision={period,examId:revisionExam,questionId:'essay',points:5};
+ const options=await call('previewPointRevision',{period,examId:revisionExam});
+ assert.deepEqual(options.questions.map(q=>[q.id,q.number]),[[question.id,1],['complex',2],['essay',3]]);
+ const savedExam=await record(revisionExam);
+ await writeRecord(revisionExam,'exam',{...savedExam,end:new Date(now+60_000).toISOString()});
+ await call('previewPointRevision',revision,400);
+ await writeRecord(revisionExam,'exam',savedExam);
+ const preview=await call('previewPointRevision',revision);
+ assert.equal(preview.count,3);
+ assert.equal(preview.needsReview,1);
+ assert.equal(preview.published,1);
+ assert.deepEqual(ids.map(getAttemptStorage),originalStorage);
+ await call('applyPointRevision',{...revision,previewKey:preview.previewKey},400);
+ sql.prepare('UPDATE attempts SET version=version+1 WHERE id=?').run(ids[1]);
+ await call('applyPointRevision',{...revision,previewKey:preview.previewKey,reopenPublished:true},400);
+ assert.deepEqual(ids.map(getAttemptStorage),originalStorage);
+ const refreshed=await call('previewPointRevision',revision);
+ await call('applyPointRevision',{...revision,previewKey:refreshed.previewKey,reopenPublished:true});
+ assert.deepEqual((await record('snapshot-'+revisionExam)).questions,weighted);
+ assert.deepEqual((await record(revisionBank)).questions,weighted);
+ assert.deepEqual(getAttemptStorage(attemptId),unrelatedStorage);
+ for(const [i,id] of ids.entries()){
+   const current=getAttemptStorage(id);
+   assert.equal(current.question_data,originalStorage[i].question_data);
+   const stored=JSON.parse(current.data), prior=JSON.parse(originalStorage[i].data);
+   assert.deepEqual(stored.questions,prior.questions);
+   assert.deepEqual(stored.answers,prior.answers);
+   assert.equal(stored.status,'Dikumpulkan');
+   assert.equal(stored.published,false);
+ }
+ const report=await read({detail:'gradeExam',id:revisionExam});
+ const reviewed=report.attempts.find(a=>a.id===ids[0]);
+ const ready=report.attempts.find(a=>a.id===ids[1]);
+ assert.deepEqual(reviewed.pointReview,['essay']);
+ assert.equal(reviewed.pointRevision.beforeScore,92.5);
+ assert.equal(reviewed.graded,false);
+ assert.deepEqual(ready.points,{earned:7,maximum:8,provisional:false});
+ assert.equal(ready.score,87.5);
+ assert.equal(ready.pointRevision.beforeScore,70);
+ const correctedDetail=await read({detail:'grade',id:ids[0]});
+ assert.equal(correctedDetail.questions.find(q=>q.id==='essay').points,5);
+ await call('publishMany',{period,ids:ids.slice(0,2)},400);
+ await call('grade',{period,id:ids[0],grades:{complex:2,essay:6}},400);
+ await call('grade',{period,id:ids[0],version:correctedDetail.version-1,grades:{complex:2,essay:5}},400);
+ await call('grade',{period,id:ids[0],version:correctedDetail.version,grades:{complex:2,essay:5}});
+ await call('publishMany',{period,ids:ids.slice(0,2)});
+ const studentResult=await call('enter',{token:tokenForPublishedResult});
+ assert.equal(studentResult.score,87.5);
+ assert.equal(studentResult.questions.find(q=>q.id==='essay').points,7);
+ const publishedReport=await read({detail:'gradeExam',id:revisionExam});
+ assert.equal(publishedReport.attempts.find(a=>a.id===ids[0]).score,100);
+ assert.equal(publishedReport.attempts.find(a=>a.id===ids[0]).pointReview,undefined);
+ const automaticRevision={period,examId:revisionExam,questionId:question.id,points:3};
+ const autoPreview=await call('previewPointRevision',automaticRevision);
+ await call('applyPointRevision',{...automaticRevision,previewKey:autoPreview.previewKey,reopenPublished:true});
+ const automaticReport=await read({detail:'gradeExam',id:revisionExam});
+ assert.equal(automaticReport.attempts.find(a=>a.id===ids[1]).score,90);
+ assert.equal(automaticReport.attempts.find(a=>a.id===ids[2]).points.maximum,10);
+ user={email:'r6-admin-smp@test.invalid',displayName:'Admin SMP'};
+ await call('previewPointRevision',revision,400);
+ user={email:'scoped-grader@test.invalid',displayName:'Guru Koreksi QA'};
+ await call('previewPointRevision',{...revision,examId:'r6-exam-sd'},400);
+ for(const id of ids)sql.prepare('DELETE FROM attempts WHERE id=?').run(id);
+ for(const id of [revisionExam,'snapshot-'+revisionExam,revisionBank])sql.prepare('DELETE FROM records WHERE id=?').run(id);
+
  await writeRecord(examId,'exam',schedule);
  setAttempt.run(JSON.stringify(grade),null,attemptId);
  user={email:'r6-admin-smp@test.invalid',displayName:'Admin SMP'};

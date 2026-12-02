@@ -44,6 +44,10 @@ function postgresQuery(source: string) {
     .replace("(SELECT json_group_array(json_extract(value,'$.id')) FROM json_each(attempts.data,'$.questions'))","(SELECT jsonb_agg(q->'id')::text FROM jsonb_array_elements(NULLIF(attempts.data::jsonb->'questions','null'::jsonb)) AS items(q))")
     // Bind serialized JSON as text so Postgres.js does not JSON-encode it again.
     .replace("json_patch(json_set(data,'$.answers',json_patch(COALESCE(json_extract(data,'$.answers'),'{}'),json(?)),'$.lastSavedAt',?,'$.lastSeenAt',?),json(?))","(jsonb_set(data::jsonb,'{answers}',COALESCE(NULLIF(data::jsonb->'answers','null'::jsonb),'{}'::jsonb) || ?::text::jsonb) || jsonb_build_object('lastSavedAt',?::bigint,'lastSeenAt',?::bigint) || ?::text::jsonb)::text")
+    .replace("json_extract(value,'$.id') AS id, json_extract(value,'$.version') AS version,\n        json_extract(value,'$.patch') AS patch FROM json_each(?)",
+      "value->>'id' AS id, (value->>'version')::integer AS version, NULLIF(value->'patch','null'::jsonb) AS patch FROM jsonb_array_elements(?::text::jsonb) AS entries(value)")
+    .replace("json_patch(data,point_changes.patch)","(data::jsonb || point_changes.patch)::text")
+    .replace("json_extract(data,'$.pointRevision.key')","(data::jsonb #>> '{pointRevision,key}')")
     .replace("json_set(data,'$.published',json('true'),'$.publishedAt',?)","(data::jsonb || jsonb_build_object('published',true,'publishedAt',?::bigint))::text");
   let index=0;
   return q.replace(/\?/g,()=>'$'+(++index));
