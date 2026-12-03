@@ -43,11 +43,35 @@ function teacherDuty(staff:any,exam:any,action:string){
    d.role==='grade'&&action==='grade'||
    d.role==='proctor'&&['token','monitor'].includes(action)));
 }
-function teacherNavigation(staff:any,exams:any[]){
+function teaches(staff:any,x:any){if(staff.role!=='Guru')return true;const tasks=staff.assignments?.length?staff.assignments:[{unit:staff.unit,subject:staff.subject,classes:[]}];return tasks.some((t:any)=>t.unit===x.unit&&t.subject===x.subject&&(!t.grade||!x.grade||t.grade===x.grade)&&(!t.classes?.length||(x.className?t.classes.includes(x.className):!x.grade||staff.assignedClassLevels?.some((c:any)=>c.unit===x.unit&&t.classes.includes(c.name)&&String(c.grade||c.name.match(/^\d+/)?.[0])===x.grade))));}
+async function authoredGradingExams(database:typeof env.DB,staff:any,exams:any[]){
+ const allowed=new Set<string>();
+ if(staff.role!=='Guru'||staff.disabled||staff.deletedAt||!staff.assignments?.length)return allowed;
+ const now=Date.now();
+ const candidates=exams.filter(e=>e.id&&e.unit===staff.unit&&e.bankId&&e.className&&e.subject&&!e.deletedAt&&!e.simulation&&
+   Date.parse(e.end)<=now&&teaches(staff,e)&&!teacherDuty(staff,e,'grade'));
+ const ids=[...new Set<string>(candidates.map(e=>e.bankId))];
+ const subjects=new Map<string,string>();
+ for(let offset=0;offset<ids.length;offset+=80){
+   const batch=ids.slice(offset,offset+80);
+   const {results}=await database.prepare(
+     "SELECT id,json_extract(data,'$.subject') AS subject FROM records WHERE kind='bank' "+
+     "AND json_extract(data,'$.unit')=? AND json_extract(data,'$.createdBy')=? "+
+     "AND COALESCE(CAST(json_extract(data,'$.simulation') AS TEXT),'') IN ('','0','false') "+
+     "AND (COALESCE(CAST(json_extract(data,'$.deletedAt') AS TEXT),'') IN ('','0','false') "+
+     "OR CAST(json_extract(data,'$.retainQuestions') AS TEXT) IN ('1','true')) "+
+     "AND id IN ("+batch.map(()=>'?').join(',')+")"
+   ).bind(staff.unit,staff.id,...batch).all();
+   for(const bank of results)subjects.set(bank.id,bank.subject);
+ }
+ for(const exam of candidates)if(subjects.get(exam.bankId)===exam.subject&&subjects.has(exam.bankId))allowed.add(exam.id);
+ return allowed;
+}
+function teacherNavigation(staff:any,exams:any[],authoredGrades:ReadonlySet<string>=new Set()){
  return {
    token:exams.some(e=>teacherDuty(staff,e,'token')),
    monitor:exams.some(e=>teacherDuty(staff,e,'monitor')),
-   grade:exams.some(e=>teacherDuty(staff,e,'grade')),
+   grade:authoredGrades.size>0||exams.some(e=>teacherDuty(staff,e,'grade')),
  };
 }
 
@@ -174,16 +198,28 @@ async function all(kind:string){let base=await annualList(await rawAll(kind),kin
 async function get(key:string){let raw=await rawGet(key);if(raw)raw=await annual(raw,raw._kind,period.year);if(raw&&period.semester===2&&academic(raw._kind,raw)){const snapshot=await rawGet(profileKey(key));if(snapshot)return {...snapshot,id:key,_kind:raw._kind};}return raw;}
 async function put(kind:string,data:any){if((kind==='student'||kind==='staff'&&data.role==='Guru')&&period.semester===1&&data.id){const base=await rawGet(data.id);if(base&&(base.year||'2026/2027')!==(data.year||period.year)){const key=(kind==='staff'?'teacher':'student')+'-year:'+(data.year||period.year)+':'+data.id,old=await rawGet(key);if(old&&data.version!==undefined&&data.version!==old.version)fail('Data telah berubah. Muat ulang dan coba lagi.');await rawPut(kind==='staff'?'teacher_year':'student_year',{...data,id:key,year:data.year||period.year,version:old?.version});return data.id;}}if(period.semester!==2||!academic(kind,data))return rawPut(kind,data);const key=data.id||id();let base=await rawGet(key);if(!base){await rawPut(kind,{...data,id:key,version:undefined,semester2Only:true});base=await rawGet(key);}const old=await rawGet(profileKey(key));if(old&&data.version!==undefined&&data.version!==old.version)fail('Data telah berubah. Muat ulang dan coba lagi.');await rawPut('academic_profile',{...data,id:profileKey(key),version:old?.version,profileKind:kind,profileYear:period.year});return key;}
 const inPeriod=(x:any)=>(x.year||'2026/2027')===period.year&&Number(x.semester||1)===period.semester;
+const authoredGrades=new Set<string>();
 function examPermission(who:any,e:any,action:string){
  if(!e||e.deletedAt)return false;
  if(who.role==='Super Admin')return true;
  if(who.role==='Admin Unit')return who.unit===e.unit;
  if(who.role!=='Guru'||who.unit!==e.unit||!inPeriod(e))return false;
- if(teacherDuty(who,e,action))return true;
+ if(teacherDuty(who,e,action)||action==='grade'&&authoredGrades.has(e.id))return true;
  if(action!=='bank'||(e.duties||[]).some((d:any)=>d.staffId===who.id||d.role==='full'))return false;
  return teaches(who,e)||homeroomCanWrite(who,e);
 }
 function requireExam(who:any,e:any,action:string){if(!examPermission(who,e,action))fail('Jadwal di luar kewenangan Anda.');}
+async function canGradeExam(staff:any,exam:any){
+ if(examPermission(staff,exam,'grade'))return true;
+ if(!exam||exam._kind!=='exam'||!inPeriod(exam))return false;
+ const allowed=await authoredGradingExams(db(),staff,[exam]);
+ if(!allowed.has(exam.id))return false;
+ authoredGrades.add(exam.id);
+ return true;
+}
+async function requireGrading(staff:any,exam:any){
+ if(!await canGradeExam(staff,exam))fail('Jadwal di luar kewenangan Anda.');
+}
 async function studentsFor(e:any){const year=e.year||'2026/2027';if(Number(e.semester||1)!==2)return (await annualList((await rawAll('student')).filter((s:any)=>!s.semester2Only),'student',year)).filter((x:any)=>!x.deletedAt);return (await rawAll('academic_profile')).filter((s:any)=>s.profileKind==='student'&&s.profileYear===year).map((s:any)=>({...s,id:s.id.slice(('semester2:'+year+':').length)}));}
 async function studentFor(id:string,e:any){if(Number(e.semester||1)===2){const profile=await rawGet('semester2:'+(e.year||'2026/2027')+':'+id);if(profile)return {...profile,id};}const raw=await rawGet(id);return raw?await annual(raw,'student',e.year||'2026/2027'):null;}
 function matchesEnrollment(student:any,exam:any){
@@ -434,7 +470,6 @@ async function startWithUniqueOrder(a:any,questions:Question[]){
  }
  fail('Banyak siswa sedang mulai bersamaan. Silakan tekan mulai kembali; jawaban tetap aman.');
 }
-function teaches(staff:any,x:any){if(staff.role!=='Guru')return true;const tasks=staff.assignments?.length?staff.assignments:[{unit:staff.unit,subject:staff.subject,classes:[]}];return tasks.some((t:any)=>t.unit===x.unit&&t.subject===x.subject&&(!t.grade||!x.grade||t.grade===x.grade)&&(!t.classes?.length||(x.className?t.classes.includes(x.className):!x.grade||staff.assignedClassLevels?.some((c:any)=>c.unit===x.unit&&t.classes.includes(c.name)&&String(c.grade||c.name.match(/^\d+/)?.[0])===x.grade))));}
 function homeroomCanWrite(staff:any,x:any){return x.unit==='SD'&&!!(x.grade||x.className)&&(staff.homeroomClasses||[]).some((c:any)=>(!x.grade||c.grade===x.grade)&&(!x.className||c.name===x.className));}
 function publicAttempt(a:any,exam:any,student:any){return {id:a.id,student:{name:student.name,nis:student.nis,unit:student.unit,className:student.className},exam:{title:exam.title,subject:exam.subject,duration:exam.duration,start:exam.start,end:exam.end,strictExit:!!a.strictExit,browserGuard:!!a.browserGuard,instructions:exam.instructions||'Periksa jawaban sebelum mengumpulkan. Hubungi pengawas bila mengalami kendala.'},status:a.status,resetCount:a.resetCount||0,pauseUntil:a.pauseUntil,securityLocked:!!a.securityLocked,securityReason:a.securityReason,pausedAt:a.pausedAt,remainingMs:a.remainingMs,startedAt:a.startedAt,submitAfter:a.submitAfter,deadline:a.deadline,lastSavedAt:a.lastSavedAt,answers:a.answers||{},flags:a.flags||[],questions:(a.questions||[]).map(({key,keywords,...q}:Question)=>q),published:!!a.published,score:a.published?a.score:null,serverNow:Date.now()}}
 function relatedClass(staff:any,c:any){return staff.role!=='Guru'||c.homeroomId===staff.id||(staff.assignments||[]).some((t:any)=>t.unit===c.unit&&(!t.classes?.length||t.classes.includes(c.name)));}
@@ -505,7 +540,7 @@ async function gradingRows(examId:string,bankId:string|undefined,now:number,exam
 async function reviseExamPoints(staff:any, request:any){
  const exam=await get(request.examId);
  if(!exam||exam._kind!=='exam'||exam.deletedAt||!inPeriod(exam))fail('Jadwal tidak ditemukan.');
- requireExam(staff,exam,'grade');
+ await requireGrading(staff,exam);
  const now=Date.now();
  if(!(Date.parse(exam.end)<=now))fail('Revisi poin tersedia setelah ujian berakhir.');
  const {running,bankQuestions,bankVersion,rows}=await gradingRows(exam.id,exam.bankId,now,exam.end);
@@ -825,10 +860,12 @@ async function readStaffMenu(staff:any,menu:string,user:any,authMethod:string){
    menu==='Buat soal'?db().prepare("SELECT id,json_remove(data,'$.form') AS summary,json_extract(data,'$.form.title') AS title FROM records WHERE kind=? AND json_extract(data,'$.ownerId')=?").bind('draft',staff.id).all().then(r=>r.results):[],
    menu==='Pengelola'?authRecords('credential').then(rows=>rows.map((c:any)=>({staffId:c.staffId,username:c.username}))):[],
  ]);
+ const authorAccess=await authoredGradingExams(db(),staff,exams.filter(inPeriod));
+ if(examAction==='grade')for(const id of authorAccess)authoredGrades.add(id);
  const visibleClasses=classesVisibleTo(staff,classes,exams);
  const teacherClasses=teacher?compactRoster?(staff.homeroomClasses||[]):classesVisibleTo(staff,kinds.includes('class')?classes:await all('class'),exams):visibleClasses;
  const permittedExams=examsVisibleTo(staff,exams,teacherClasses);
- const navigation=teacher?teacherNavigation(staff,permittedExams):undefined;
+ const navigation=teacher?teacherNavigation(staff,permittedExams,authorAccess):undefined;
  let visibleExams=kinds.includes('exam')?permittedExams:[];
  if(examAction)visibleExams=visibleExams.filter(e=>examPermission(staff,e,examAction));
  if(menu==='Koreksi & nilai'){
@@ -939,7 +976,7 @@ async function readStaffMenuDetail(staff:any,kind:string,key:string){
  }
  if(kind==='gradeExam'){
    const exam=await get(key);
-   if(!exam||exam._kind!=='exam'||exam.deletedAt||!inPeriod(exam)||!examPermission(staff,exam,'grade'))return missing();
+   if(!exam||exam._kind!=='exam'||exam.deletedAt||!inPeriod(exam)||!await canGradeExam(staff,exam))return missing();
    const now=Date.now();
    if(!(Date.parse(exam.end)<=now))return Response.json({error:'Jadwal ujian masih berlangsung.'},{status:409,headers});
    const {running,bankQuestions,rows}=await gradingRows(exam.id,exam.bankId,now,exam.end);
@@ -972,7 +1009,7 @@ async function readStaffMenuDetail(staff:any,kind:string,key:string){
    const row:any=await db().prepare('SELECT id,exam_id FROM attempts WHERE id=?').bind(key).first();
    if(!row)return missing();
    const exam=await get(row.exam_id);
-   if(!exam||exam._kind!=='exam'||exam.deletedAt||!inPeriod(exam)||!examPermission(staff,exam,'grade'))return missing();
+   if(!exam||exam._kind!=='exam'||exam.deletedAt||!inPeriod(exam)||!await canGradeExam(staff,exam))return missing();
    const full:any=await db().prepare('SELECT data,version,question_data FROM attempts WHERE id=? AND exam_id=?').bind(key,exam.id).first();
    if(!full)return missing();
    const attempt=await readAttempt(full);
@@ -1018,6 +1055,8 @@ async function GET(req:Request){try{
    db().prepare(operations?"SELECT id,version,json_remove(data,'$.questions') AS data FROM records WHERE kind=?":'SELECT * FROM records WHERE kind=?').bind('bank').all().then(result=>
      result.results.map((row:any)=>({...JSON.parse(row.data),id:row.id,version:row.version}))),
  ]);
+ const authorAccess=await authoredGradingExams(db(),staff,exams.filter(inPeriod));
+ if(!operations)for(const id of authorAccess)authoredGrades.add(id);
  const banks=bankRows.filter((bank:any)=>!bank.deletedAt);
  const scope=(x:any)=>staffDataScope(staff,x);
  const visibleClasses=classesVisibleTo(staff,classes,exams);
@@ -1045,7 +1084,7 @@ async function GET(req:Request){try{
  const [sharedRows,snapshotRows]=await Promise.all([all('shared_token'),operations?[]:all('snapshot')]);
  banks.push(...bankRows.filter((bank:any)=>bank.deletedAt&&bank.retainQuestions).map((bank:any)=>({...bank,archived:true})));
  const safeAttempts=operations?rs:rs.map(({sessionHash,...a}:any)=>{const e=examsById.get(a.examId);if(staff.role==='Guru'&&!examPermission(staff,e,'grade'))return {id:a.id,studentId:a.studentId,examId:a.examId,status:a.status,published:a.published,score:null,graded:a.graded,readOnly:true,submittedAt:a.submittedAt,timedOut:a.timedOut,resetCount:a.resetCount||0,pauseUntil:a.pauseUntil,securityLocked:!!a.securityLocked,securityReason:a.securityReason,pausedAt:a.pausedAt,actionNotes:a.actionNotes,answeredCount:Object.values(a.answers||{}).filter(Boolean).length,questionCount:a.questions?.length||0};return a;});
- return Response.json({demo,operations,period,navigation:staff.role==='Guru'?teacherNavigation(staff,examsVisible):undefined,classes:visibleClasses.filter((c:any)=>c.year===period.year),topics:topics.filter(scope).filter(inPeriod),years:await all('year'),activeYear,authMethod,loginAccounts:staff.role==='Super Admin'&&!demo&&!operations?(await authRecords('credential')).map((c:any)=>({staffId:c.staffId,username:c.username})):[],catalogReady:!!(await get('catalog-v2')),subjects:subjects.filter(scope),user,staff,students:students.filter((s:any)=>(s.year||'2026/2027')===period.year).filter(scope).filter((x:any)=>staff.role!=='Guru'||visibleClasses.some((c:any)=>c.unit===x.unit&&c.name===x.className&&c.year===(x.year||'2026/2027'))),exams:examsVisible.map((e:any)=>({...e,tokenExpiresAt:(()=>{const t=sharedRows.find((v:any)=>v.id==='shared-'+e.id);return t?(t.issuedSlot===undefined?Math.floor(Date.now()/900000)+1:t.issuedSlot+1)*900000:0})(),questionSources:(staff.role!=='Guru'||banks.some((b:any)=>b.id===e.bankId&&canPreviewBank(staff,b,examsVisible))?snapshotRows.find((x:any)=>x.id==='snapshot-'+e.id)?.questions||banks.find((b:any)=>b.id===e.bankId)?.questions||[]:[]).map((q:any)=>q.sourceId||q.id),canMonitor:examPermission(staff,e,'monitor'),canManageAttempt:examPermission(staff,e,'monitor'),canProctor:examPermission(staff,e,'token'),canGrade:examPermission(staff,e,'grade'),canWrite:examPermission(staff,e,'bank')})),banks:banks.filter((b:any)=>scope(b)&&canPreviewBank(staff,b,examsVisible)).map((b:any)=>({...b,canPreviewPackage:true})),drafts:(operations?[]:await all('draft')).filter((d:any)=>d.ownerId===staff.id&&inPeriod(d)),staffList:people.filter((x:any)=>x.role!=='Guru'||belongsYear(x)).filter(scope).filter((p:any)=>staff.role==='Super Admin'||p.role==='Guru'&&(staff.role!=='Guru'||p.id===staff.id)).map((p:any)=>staff.role==='Guru'?{id:p.id,name:p.name,unit:p.unit,role:p.role,gender:p.gender,assignments:p.assignments,subject:p.subject}:p),attempts:safeAttempts,audit:staff.role==='Guru'?[]:logs.filter(scope).slice(-50).reverse()},{headers:{'Cache-Control':'no-store'}});
+ return Response.json({demo,operations,period,navigation:staff.role==='Guru'?teacherNavigation(staff,examsVisible,authorAccess):undefined,classes:visibleClasses.filter((c:any)=>c.year===period.year),topics:topics.filter(scope).filter(inPeriod),years:await all('year'),activeYear,authMethod,loginAccounts:staff.role==='Super Admin'&&!demo&&!operations?(await authRecords('credential')).map((c:any)=>({staffId:c.staffId,username:c.username})):[],catalogReady:!!(await get('catalog-v2')),subjects:subjects.filter(scope),user,staff,students:students.filter((s:any)=>(s.year||'2026/2027')===period.year).filter(scope).filter((x:any)=>staff.role!=='Guru'||visibleClasses.some((c:any)=>c.unit===x.unit&&c.name===x.className&&c.year===(x.year||'2026/2027'))),exams:examsVisible.map((e:any)=>({...e,tokenExpiresAt:(()=>{const t=sharedRows.find((v:any)=>v.id==='shared-'+e.id);return t?(t.issuedSlot===undefined?Math.floor(Date.now()/900000)+1:t.issuedSlot+1)*900000:0})(),questionSources:(staff.role!=='Guru'||banks.some((b:any)=>b.id===e.bankId&&canPreviewBank(staff,b,examsVisible))?snapshotRows.find((x:any)=>x.id==='snapshot-'+e.id)?.questions||banks.find((b:any)=>b.id===e.bankId)?.questions||[]:[]).map((q:any)=>q.sourceId||q.id),canMonitor:examPermission(staff,e,'monitor'),canManageAttempt:examPermission(staff,e,'monitor'),canProctor:examPermission(staff,e,'token'),canGrade:examPermission(staff,e,'grade'),canWrite:examPermission(staff,e,'bank')})),banks:banks.filter((b:any)=>scope(b)&&canPreviewBank(staff,b,examsVisible)).map((b:any)=>({...b,canPreviewPackage:true})),drafts:(operations?[]:await all('draft')).filter((d:any)=>d.ownerId===staff.id&&inPeriod(d)),staffList:people.filter((x:any)=>x.role!=='Guru'||belongsYear(x)).filter(scope).filter((p:any)=>staff.role==='Super Admin'||p.role==='Guru'&&(staff.role!=='Guru'||p.id===staff.id)).map((p:any)=>staff.role==='Guru'?{id:p.id,name:p.name,unit:p.unit,role:p.role,gender:p.gender,assignments:p.assignments,subject:p.subject}:p),attempts:safeAttempts,audit:staff.role==='Guru'?[]:logs.filter(scope).slice(-50).reverse()},{headers:{'Cache-Control':'no-store'}});
  }catch(e:any){return Response.json({error:e.message},{status:401})}}
 async function saveCompactStudentUpdate(b:any){
  const saving=b.action==='saveAnswers';
@@ -1303,7 +1342,7 @@ if(b.action==='generateShared'||b.action==='viewShared'){
  return Response.json({token,examId:e.id,exam:e.title,className:e.className,expiresAt:Date.parse(e.end),serverNow:Date.now()},{headers:{'Cache-Control':'no-store'}});
 }
 if(b.action==='previewPointRevision'||b.action==='applyPointRevision')return await reviseExamPoints(staff,b);
-if(b.action==='publishMany'){const ids=b.ids;if(!Array.isArray(ids)||!ids.length||ids.length>1000)fail('Pilih hasil yang akan dipublikasikan.');const ready=[];for(const key of [...new Set(ids)]){const row:any=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(key).first();if(!row)fail('Hasil tidak ditemukan.');const a=await readAttempt(row);const e=await get(a.examId);requireExam(staff,e,'grade');if(alignGradingKeys(a,await get(e.bankId))||!a.graded||a.status!=='Dikumpulkan')fail('Semua siswa terpilih harus selesai dinilai.');if(!a.published)ready.push({id:a.id,version:a.version});}if(ready.length){const terms=ready.map(()=>'(id=? AND version=?)').join(' OR ');const params=ready.flatMap(a=>[a.id,a.version]);const result=await db().prepare("UPDATE attempts SET data=json_set(data,'$.published',json('true'),'$.publishedAt',?),version=version+1 WHERE ("+terms+") AND (SELECT COUNT(*) FROM attempts WHERE "+terms+")=?").bind(Date.now(),...params,...params,ready.length).run();if(result.meta.changes!==ready.length)fail('Data nilai berubah. Muat ulang sebelum mempublikasikan.');}await audit(staff,'Publikasi nilai terpilih',String(ready.length));return Response.json({ok:true});}
+if(b.action==='publishMany'){const ids=b.ids;if(!Array.isArray(ids)||!ids.length||ids.length>1000)fail('Pilih hasil yang akan dipublikasikan.');const ready=[];for(const key of [...new Set(ids)]){const row:any=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(key).first();if(!row)fail('Hasil tidak ditemukan.');const a=await readAttempt(row);const e=await get(a.examId);await requireGrading(staff,e);if(alignGradingKeys(a,await get(e.bankId))||!a.graded||a.status!=='Dikumpulkan')fail('Semua siswa terpilih harus selesai dinilai.');if(!a.published)ready.push({id:a.id,version:a.version});}if(ready.length){const terms=ready.map(()=>'(id=? AND version=?)').join(' OR ');const params=ready.flatMap(a=>[a.id,a.version]);const result=await db().prepare("UPDATE attempts SET data=json_set(data,'$.published',json('true'),'$.publishedAt',?),version=version+1 WHERE ("+terms+") AND (SELECT COUNT(*) FROM attempts WHERE "+terms+")=?").bind(Date.now(),...params,...params,ready.length).run();if(result.meta.changes!==ready.length)fail('Data nilai berubah. Muat ulang sebelum mempublikasikan.');}await audit(staff,'Publikasi nilai terpilih',String(ready.length));return Response.json({ok:true});}
 if(b.action==='makeup'||b.action==='retake'){
  const row:any=b.id?await db().prepare('SELECT data FROM attempts WHERE id=?').bind(b.id).first():null;
  const original=row?JSON.parse(row.data):null;
@@ -1405,7 +1444,7 @@ else if(b.action==='reissue'){
 const row:any=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(b.id).first();if(!row)fail('Peserta tidak ditemukan.');const a={...JSON.parse(row.data),version:row.version};const e=await get(a.examId);can(staff,e.unit,'token');if(a.status==='Dikumpulkan')fail('Ujian sudah dikumpulkan.');const st=await get(a.studentId);if(a.status==='Mengerjakan'&&a.sessionHash)await put('token_session',{id:'token-session-'+row.token_hash,attemptId:a.id,sessionHash:a.sessionHash});const token=await issueToken(a,true);await audit(staff,'Ganti token; jawaban dan waktu tetap',a.id);return Response.json({issued:[{name:st.name,nis:st.nis,className:st.className,token,exam:e.title}]});
 }
 else if(b.action==='grade'||b.action==='publish'||b.action==='reopenGrade'){
-const row:any=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(b.id).first();if(!row)fail('Hasil tidak ditemukan');const a=await readAttempt(row);const e=await get(a.examId);requireExam(staff,e,'grade');if(b.action==='grade'&&b.version!==undefined&&b.version!==a.version)fail('Data nilai berubah. Buka kembali koreksi siswa sebelum menyimpan.');await settleAttempt(a,e.end);if(a.status!=='Dikumpulkan')fail('Ujian belum dikumpulkan.');if(b.action==='reopenGrade'){if(!a.published)fail('Nilai belum terbit.');a.published=false;a.graded=false;delete a.publishedAt;await saveAttempt(a);await audit(staff,'Buka koreksi ulang',a.id);return Response.json({ok:true});}if(a.published)fail('Nilai sudah dipublikasikan dan dikunci.');alignGradingKeys(a,await get(e.bankId));if(b.action==='grade'){const questions=withGradingPoints(a.questions,a.gradingPointOverrides);const automatic=mark(questions,a.answers);for(const q of questions){if(!editableGrade(q))continue;const g=b.grades[q.id];if(g==null||g===''||!Number.isFinite(Number(g))||Number(g)<0||Number(g)>q.points)fail('Isi nilai seluruh soal dalam batas poin.');}a.grades=Object.fromEntries(questions.map(q=>[q.id,editableGrade(q)?Number(b.grades[q.id]):automatic[q.id]]));delete a.pointReview;a.feedback=String(b.feedback||'');a.correctedBy=staff.email;a.correctedAt=Date.now();a.score=Math.round(Object.values(a.grades).reduce((s:number,n:any)=>s+Number(n),0)/(questions.reduce((s,q)=>s+q.points,0))*10000)/100;a.graded=true;}else{if(!a.graded)fail('Selesaikan koreksi dahulu.');a.published=true;a.publishedAt=Date.now()}await saveAttempt(a);await audit(staff,b.action==='grade'?'Koreksi nilai':'Publikasi nilai',a.id);
+const row:any=await db().prepare('SELECT * FROM attempts WHERE id=?').bind(b.id).first();if(!row)fail('Hasil tidak ditemukan');const a=await readAttempt(row);const e=await get(a.examId);await requireGrading(staff,e);if(b.action==='grade'&&b.version!==undefined&&b.version!==a.version)fail('Data nilai berubah. Buka kembali koreksi siswa sebelum menyimpan.');await settleAttempt(a,e.end);if(a.status!=='Dikumpulkan')fail('Ujian belum dikumpulkan.');if(b.action==='reopenGrade'){if(!a.published)fail('Nilai belum terbit.');a.published=false;a.graded=false;delete a.publishedAt;await saveAttempt(a);await audit(staff,'Buka koreksi ulang',a.id);return Response.json({ok:true});}if(a.published)fail('Nilai sudah dipublikasikan dan dikunci.');alignGradingKeys(a,await get(e.bankId));if(b.action==='grade'){const questions=withGradingPoints(a.questions,a.gradingPointOverrides);const automatic=mark(questions,a.answers);for(const q of questions){if(!editableGrade(q))continue;const g=b.grades[q.id];if(g==null||g===''||!Number.isFinite(Number(g))||Number(g)<0||Number(g)>q.points)fail('Isi nilai seluruh soal dalam batas poin.');}a.grades=Object.fromEntries(questions.map(q=>[q.id,editableGrade(q)?Number(b.grades[q.id]):automatic[q.id]]));delete a.pointReview;a.feedback=String(b.feedback||'');a.correctedBy=staff.email;a.correctedAt=Date.now();a.score=Math.round(Object.values(a.grades).reduce((s:number,n:any)=>s+Number(n),0)/(questions.reduce((s,q)=>s+q.points,0))*10000)/100;a.graded=true;}else{if(!a.graded)fail('Selesaikan koreksi dahulu.');a.published=true;a.publishedAt=Date.now()}await saveAttempt(a);await audit(staff,b.action==='grade'?'Koreksi nilai':'Publikasi nilai',a.id);
 }
 else if(b.action==='saveStaff'){const input=b.data;if(staff.role!=='Super Admin'&&!(staff.role==='Admin Unit'&&input.role==='Guru'&&input.unit===staff.unit))fail('Akses pengelola tidak diizinkan.');const s={year:period.year,niy:String(input.niy||''),name:String(input.name||''),email:String(input.email||'').trim(),role:input.role,unit:input.unit,subject:String(input.subject||''),subjectId:'',gender:String(input.gender||''),permission:input.role==='Guru'?'Full akses':input.permission,assignments:Array.isArray(input.assignments)?input.assignments:[]};if(!s.name.trim())fail('Isi nama pengelola.');if(!s.email&&s.role==='Guru')s.email=(s.niy||id())+'@teacher.local';if(!s.email?.includes('@')||!['Super Admin','Admin Unit','Guru'].includes(s.role))fail('Email atau peran tidak valid.');if(!['Full akses','Upload dan koreksi','Koreksi saja'].includes(s.permission))fail('Hak akses tidak valid.');for(const task of s.assignments){if(s.role==='Guru'&&task.unit!==s.unit)fail('Unit penugasan harus sama dengan unit utama guru.');task.subject=(await subjectFor(task.unit,task.subject)).name;if(!Array.isArray(task.classes))fail('Penugasan kelas tidak valid.');if(task.classes.includes('__NONE__'))fail('Pilih minimal satu kelas atau centang Semua kelas.');if(staff.role==='Admin Unit'&&task.unit!==staff.unit)fail('Penugasan di luar unit.');const classes=await all('class');if(task.classes.some((n:string)=>!classes.some((c:any)=>c.unit===task.unit&&c.year===period.year&&c.name===n)))fail('Pilih kelas dari master.');}if(s.role==='Guru'){s.subject=s.assignments[0]?.subject||s.subject;if(s.subject){const sub=await subjectFor(s.unit,s.subject);s.subjectId=sub.id;s.subject=sub.name;}}const people=await all('staff');const existing=input.id?people.find((x:any)=>x.id===input.id):people.find((x:any)=>(s.niy&&x.niy===s.niy&&x.unit===s.unit)||x.email.toLowerCase()===s.email.toLowerCase()||(!s.niy&&!input.email&&x.unit===s.unit&&x.name===s.name));if(existing&&!input.email)s.email=existing.email;if(existing&&!s.niy)s.niy=existing.niy||'';if(input.id&&!existing)fail('Guru tidak ditemukan.');if(s.niy&&people.some((p:any)=>p.id!==existing?.id&&String(p.niy||'').toLowerCase()===s.niy.toLowerCase()))fail('NIY sudah digunakan.');if(people.some((x:any)=>x.id!==existing?.id&&x.email.toLowerCase()===s.email.toLowerCase()))fail('Email sudah digunakan.');if(existing&&staff.role==='Admin Unit'&&(existing.role!=='Guru'||existing.unit!==staff.unit))fail('Akun di luar unit.');if(existing?.email.toLowerCase()===user.email.toLowerCase())fail('Akun sendiri tidak dapat diubah di sini.');const staffKey=await put('staff',{...existing,...s,contractNo:existing?.contractNo||String(people.filter((p:any)=>p.role==='Guru'&&p.unit===s.unit).length+1).padStart(3,'0'),disabled:existing?.disabled||false,demo:demo||existing?.demo||false,...(existing?{id:existing.id,version:existing.version}:{})});if(s.role==='Guru'){if(demo){const person=await get(staffKey);await env.DB!.prepare('INSERT INTO records(id,kind,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,version=records.version+1').bind(staffKey,'staff',JSON.stringify({...person,demo:true})).run();}await generatedAccount(await get(staffKey),false,demo);}await audit(staff,'Atur akses pengelola',s.email);}
 else fail('Tindakan tidak dikenal');return Response.json({ok:true});
@@ -1414,15 +1453,27 @@ else fail('Tindakan tidak dikenal');return Response.json({ok:true});
 if(demo&&!await get("catalog-v2"))await ensureCatalog();
 return {GET,POST};
 }
+async function entryTeacherAssignments(staff:any,database:typeof env.DB,year:string,semester:number){
+ const read=async(id:string)=>{
+   const row=await database.prepare('SELECT data FROM records WHERE id=?').bind(id).first();
+   return row?JSON.parse(String(row.data)):null;
+ };
+ const annual=await read('teacher-year:'+year+':'+staff.id);
+ const profile=semester===2?await read('semester2:'+year+':'+staff.id):null;
+ const assigned=profile||annual||staff;
+ return {...staff,assignments:(assigned.year||'2026/2027')===year&&!assigned.disabled&&!assigned.deletedAt?assigned.assignments:[]};
+}
 async function entryTeacherNavigation(staff:any,req:Request){
  const query=new URL(req.url).searchParams;
  const recordsTable=staff.demo?'demo_records':'records';
  const yearRow=query.get('year')?null:await env.DB.prepare('SELECT data FROM '+recordsTable+' WHERE id=?').bind('active-year').first();
  const year=query.get('year')||(yearRow?JSON.parse(String(yearRow.data)).name:'2026/2027');
  const semester=query.get('semester')==='2'?2:1;
- const {results}=await env.DB.prepare("SELECT json_remove(data,'$.instructions','$.studentIds','$.excludedStudentIds') AS data FROM "+recordsTable+" WHERE kind=? AND json_extract(data,'$.unit')=?").bind('exam',staff.unit).all();
- const exams=results.map(row=>JSON.parse(row.data)).filter(e=>!e.deletedAt&&(e.year||'2026/2027')===year&&Number(e.semester||1)===semester);
- return teacherNavigation(staff,exams);
+ const {results}=await env.DB.prepare("SELECT id,json_remove(data,'$.instructions','$.studentIds','$.excludedStudentIds') AS data FROM "+recordsTable+" WHERE kind=? AND json_extract(data,'$.unit')=?").bind('exam',staff.unit).all();
+ const exams=results.map(row=>({...JSON.parse(row.data),id:row.id})).filter(e=>!e.deletedAt&&(e.year||'2026/2027')===year&&Number(e.semester||1)===semester);
+ const database={...env.DB,prepare:(sql:string)=>env.DB.prepare(sql.replace(/\brecords\b/g,recordsTable))};
+ const authorizedStaff=await entryTeacherAssignments(staff,database,year,semester);
+ return teacherNavigation(staff,exams,await authoredGradingExams(database,authorizedStaff,exams));
 }
 async function readEntry(req:Request){
  const headers={'Cache-Control':'no-store'};
