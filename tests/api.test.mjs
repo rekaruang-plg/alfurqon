@@ -1086,6 +1086,38 @@ console.log('PASS: Rev6 super admin sees three units, each unit admin only its u
  for(const id of ids)sql.prepare('DELETE FROM attempts WHERE id=?').run(id);
  for(const id of [revisionExam,'snapshot-'+revisionExam,revisionBank])sql.prepare('DELETE FROM records WHERE id=?').run(id);
 
+ const authored='auto-grade-own', authorBank='auto-grade-bank';
+ await writeRecord(authorBank,'bank',{...await record(bankId),createdBy:'scoped-peer'});
+ const autoSchedule={...schedule,bankId:authorBank,duties:[],end:new Date(now-1000).toISOString()};
+ await writeRecord(authored,'exam',{...autoSchedule,id:authored});
+ await writeRecord('auto-grade-other-class','exam',{...autoSchedule,className:'6 OUTSIDE'});
+ await writeRecord('auto-grade-other-author','exam',{...autoSchedule,bankId});
+ await writeRecord('auto-grade-active','exam',{...autoSchedule,end:new Date(now+3_600_000).toISOString()});
+ const ownResult='auto-grade-result';
+ insertRevisionAttempt.run(ownResult,studentId,authored,'auto-grade-hash',JSON.stringify({
+   ...grade,id:ownResult,examId:authored,studentId,graded:false,published:false,questions:[question],
+ }),null);
+ user={email:'scoped-peer@test.invalid',displayName:'Guru pembuat soal'};
+ assert.equal((await read({entry:'1'})).entry.navigation.grade,true);
+ queryReads=[];
+ const authoredMenu=await read({menu:'Koreksi & nilai',menuVersion:'3'});
+ assert.deepEqual(authoredMenu.exams.map(e=>e.id),[authored]);
+ const authQuery=queryReads.find(r=>r.query.includes('AS subject')&&r.query.includes("'$.createdBy'"));
+ assert(authQuery&&!authQuery.query.includes('questions'));
+ assert(!postgresQuery(authQuery.query).includes('json_extract'));
+ assert.equal((await read({detail:'gradeExam',id:authored})).attempts[0].id,ownResult);
+ assert.equal((await read({detail:'grade',id:ownResult})).id,ownResult);
+ for(const id of ['auto-grade-other-class','auto-grade-other-author','auto-grade-active'])await read({detail:'gradeExam',id},404);
+ await read({monitorExam:authored},403);
+ await call('viewShared',{period,examId:authored},400);
+ await call('grade',{period,id:ownResult,grades:{}});
+ await call('publishMany',{period,ids:[ownResult]});
+ user={email:'scoped-grader@test.invalid',displayName:'Guru Koreksi QA'};
+ await read({detail:'gradeExam',id:authored},404);
+ for(const id of [authored,authorBank,'auto-grade-other-class','auto-grade-other-author','auto-grade-active'])sql.prepare('DELETE FROM records WHERE id=?').run(id);
+ sql.prepare('DELETE FROM attempts WHERE id=?').run(ownResult);
+
+
  await writeRecord(examId,'exam',schedule);
  setAttempt.run(JSON.stringify(grade),null,attemptId);
  user={email:'r6-admin-smp@test.invalid',displayName:'Admin SMP'};

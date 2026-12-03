@@ -18,7 +18,7 @@ function postgresQuery(source: string) {
   if (/^INSERT OR IGNORE INTO /.test(q)) q=q.replace('INSERT OR IGNORE','INSERT')+' ON CONFLICT DO NOTHING';
   q=q.replace(/json_remove\(data,('\$\.[a-zA-Z]+'(?:,'\$\.[a-zA-Z]+')*)\)/g,(_match,paths:string)=>
     "(data::jsonb - ARRAY["+paths.replaceAll("$.","")+"])::text")
-    .replace(/json_extract\(data,'\$\.(status|unit|year|semester|start|end|ownerId|createdBy|simulation|className|at|graded|published|correctedAt|deadline|pausedAt|securityLocked|pauseUntil|submittedAt|resumeFor|answeredCount|answeredCountVersion)'\)/g,"(data::jsonb ->> '$1')")
+    .replace(/json_extract\(data,'\$\.(status|unit|year|semester|start|end|ownerId|createdBy|subject|deletedAt|retainQuestions|simulation|className|at|graded|published|correctedAt|deadline|pausedAt|securityLocked|pauseUntil|submittedAt|resumeFor|answeredCount|answeredCountVersion)'\)/g,"(data::jsonb ->> '$1')")
     .replace(" IN (1,'true')"," = 'true'")
     .replace(/json_extract\(records\.data,'\$\.(end|topic|title|subject|deletedAt)'\)/g,"(records.data::jsonb ->> '$1')")
     .replace("json_extract(data,'$.form.title')","(data::jsonb #>> '{form,title}')")
